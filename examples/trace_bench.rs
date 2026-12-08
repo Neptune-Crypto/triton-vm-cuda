@@ -22,8 +22,12 @@ fn main() {
     let mut checksum = bfe!(0);
     for _ in 0..repetitions {
         let start = Instant::now();
-        let output =
-            VM::run(program.clone(), input.clone().into(), NonDeterminism::default()).unwrap();
+        let output = VM::run(
+            program.clone(),
+            input.clone().into(),
+            NonDeterminism::default(),
+        )
+        .unwrap();
         run = run.min(start.elapsed());
         drop(output);
 
@@ -46,7 +50,9 @@ fn main() {
             .chain(&aet.hash_trace)
             .chain(&aet.sponge_trace)
             .enumerate()
-            .fold(bfe!(0), |sum, (i, &element)| sum + element * bfe!(i as u64 + 1));
+            .fold(bfe!(0), |sum, (i, &element)| {
+                sum + element * bfe!(i as u64 + 1)
+            });
         checksum += aet
             .u32_entries
             .iter()
