@@ -451,24 +451,33 @@ __device__ __forceinline__ void stm(u64 *m, u32 d, X v) {
     m[d + 2] = v.c2;
 }
 
-// The operations that all tapes have. `TAPE_RUN` executes a run of operations
-// with the same opcode and flags: the dispatch happens once per run.
+// The operations that all tapes have. `TAPE_RUN` executes one operation.
 //
 // The results of the previous two operations are kept in the registers
 // `last` and `before_last`. The flags say which operands are one of them,
 // and whether the result has to go to memory at all: most results are only
 // used by the next operations.
 #define TAPE_RUN(body) \
-    for (u32 i = 0; i < count; i++) { \
-        u64 op = tape[pc++]; \
-        u32 d = (op >> 16) & 0xFFFF, a = (op >> 32) & 0xFFFF, b = op >> 48; \
+    { \
         body; \
     } \
     break;
-#define TAPE_BA (a_register == 1 ? last.c0 : a_register == 2 ? before_last.c0 : m[a])
-#define TAPE_BB (b_register == 1 ? last.c0 : b_register == 2 ? before_last.c0 : m[b])
-#define TAPE_XA (a_register == 1 ? last : a_register == 2 ? before_last : ldm(m, a))
-#define TAPE_XB (b_register == 1 ? last : b_register == 2 ? before_last : ldm(m, b))
+// Fetches and decodes the next operation.
+#define TAPE_FETCH \
+    u64 op = tape[pc++]; \
+    u32 code = op & 0xFF; \
+    int a_register = (op & 0x100) ? 1 : (op & 0x800) ? 2 : 0; \
+    int b_register = (op & 0x200) ? 1 : (op & 0x1000) ? 2 : 0; \
+    bool to_memory = op & 0x400; \
+    u32 d = (op >> 16) & 0xFFFF, a = (op >> 32) & 0xFFFF, b = op >> 48;
+// Where an operand that is not in a register is: in the constants, among
+// the challenges, or in the thread's memory.
+#define TAPE_OPERAND(x) \
+    (((x) & 0x8000) ? consts + ((x) & 0x3FFF) : ((x) & 0x4000) ? chal + ((x) & 0x3FFF) : m + (x))
+#define TAPE_BA (a_register == 1 ? last.c0 : a_register == 2 ? before_last.c0 : *TAPE_OPERAND(a))
+#define TAPE_BB (b_register == 1 ? last.c0 : b_register == 2 ? before_last.c0 : *TAPE_OPERAND(b))
+#define TAPE_XA (a_register == 1 ? last : a_register == 2 ? before_last : ldm(TAPE_OPERAND(a), 0))
+#define TAPE_XB (b_register == 1 ? last : b_register == 2 ? before_last : ldm(TAPE_OPERAND(b), 0))
 #define TAPE_SET_B(expression) \
     { \
         u64 value = (expression); \
@@ -539,17 +548,13 @@ __global__ void k_air_tape(const u64 *main, const u64 *aux, u64 n, u64 unit_dist
     X acc = X::zero();
     u32 pc = 0;
     while (pc < tape_len) {
-        u64 header = tape[pc++];
-        u32 code = header & 0xFF, count = header >> 16;
-        int a_register = (header & 0x100) ? 1 : (header & 0x800) ? 2 : 0;
-        int b_register = (header & 0x200) ? 1 : (header & 0x1000) ? 2 : 0;
-        bool to_memory = header & 0x400;
+        TAPE_FETCH
         switch (code) {
         TAPE_COMMON_OPS
         case 19: TAPE_RUN(acc = acc + ldw(wt, b) * B{TAPE_BA})
         case 20: TAPE_RUN(acc = acc + ldw(wt, b) * TAPE_XA)
         case 21: TAPE_RUN(quotient = quotient + acc * B{zinv[a]}; acc = X::zero())
-        default: pc += count; break;
+        default: break;
         }
     }
     u64 slot = r * out_stride + out_offset;
@@ -575,11 +580,7 @@ __global__ void k_fill_tape(u64 *main, const u64 *aux, u64 *aux_out, u64 n, cons
     X last = X::zero(), before_last = X::zero();
     u32 pc = 0;
     while (pc < tape_len) {
-        u64 header = tape[pc++];
-        u32 code = header & 0xFF, count = header >> 16;
-        int a_register = (header & 0x100) ? 1 : (header & 0x800) ? 2 : 0;
-        int b_register = (header & 0x200) ? 1 : (header & 0x1000) ? 2 : 0;
-        bool to_memory = header & 0x400;
+        TAPE_FETCH
         switch (code) {
         TAPE_COMMON_OPS
         case 22: TAPE_RUN(main[(u64)b * n + r] = is_inapplicable ? 0 : TAPE_BA)
@@ -592,7 +593,7 @@ __global__ void k_fill_tape(u64 *main, const u64 *aux, u64 *aux_out, u64 n, cons
             TAPE_RUN(aux_out[3 * (u64)b * n + r] = is_inapplicable ? 0 : TAPE_BA;
                      aux_out[(3 * (u64)b + 1) * n + r] = 0;
                      aux_out[(3 * (u64)b + 2) * n + r] = 0)
-        default: pc += count; break;
+        default: break;
         }
     }
 }

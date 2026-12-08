@@ -68,6 +68,13 @@ impl TapeInput for DualRowIndicator {
 
 type Value = usize;
 
+/// An operand address with this bit set is an offset into the constants.
+pub const CONSTANT_OPERAND: usize = 1 << 15;
+
+/// An operand address with this bit set is an offset into the challenges'
+/// base field elements.
+pub const CHALLENGE_OPERAND: usize = 1 << 14;
+
 #[derive(Debug, Copy, Clone)]
 enum Arg {
     None,
@@ -87,6 +94,11 @@ struct Op {
 pub struct TapeBuilder {
     ops: Vec<Op>,
     widths: Vec<usize>,
+
+    /// Where the machine finds the values that are constants or challenges:
+    /// those are operands the machine reads from where they are, see
+    /// [`CONSTANT_OPERAND`] and [`CHALLENGE_OPERAND`].
+    pooled: Vec<Option<usize>>,
     pub constants: Vec<u64>,
 
     /// The values of the current section's inputs, challenges, and constants.
@@ -98,11 +110,9 @@ pub struct TapeBuilder {
 
 #[derive(Debug)]
 pub struct Tape {
-    /// Runs of operations with the same opcode and flags: a header word with
-    /// the opcode in its lowest 8 bits, the flags in the next 8 bits (see
-    /// [`TapeBuilder::finish`]), and the number of operations above, followed by
-    /// one word per operation: (unused,) destination, and two arguments, 16
-    /// bits each, lowest bits first.
+    /// One word per operation: the opcode in the lowest 8 bits, the flags
+    /// in the next 8 bits (see [`TapeBuilder::finish`]), then the destination
+    /// and the two arguments, 16 bits each.
     pub ops: Vec<u64>,
 
     /// The number of operations.
@@ -120,6 +130,7 @@ pub struct Tape {
 impl TapeBuilder {
     fn value(&mut self, width: usize) -> Value {
         self.widths.push(width);
+        self.pooled.push(None);
         self.widths.len() - 1
     }
 
@@ -138,7 +149,21 @@ impl TapeBuilder {
         if let Some(&value) = self.leafs.get(&(code, index)) {
             return value;
         }
-        let value = self.push(code, width, Arg::Immediate(index), Arg::None);
+        let value = match code {
+            LD_CONST_B | LD_CONST_X => {
+                assert!(index + width <= CHALLENGE_OPERAND);
+                let value = self.value(width);
+                self.pooled[value] = Some(CONSTANT_OPERAND | index);
+                value
+            }
+            LD_CHALLENGE => {
+                assert!(3 * index + width <= CHALLENGE_OPERAND);
+                let value = self.value(width);
+                self.pooled[value] = Some(CHALLENGE_OPERAND | (3 * index));
+                value
+            }
+            _ => self.push(code, width, Arg::Immediate(index), Arg::None),
+        };
         self.leafs.insert((code, index), value);
         value
     }
@@ -329,7 +354,7 @@ impl TapeBuilder {
                 .collect::<HashMap<_, _>>();
             let dependencies = |op: &Op| {
                 [op.a, op.b].into_iter().filter_map(|arg| match arg {
-                    Arg::Value(value) => Some(producer[&value]),
+                    Arg::Value(value) => producer.get(&value).copied(),
                     _ => None,
                 })
             };
@@ -397,6 +422,7 @@ impl TapeBuilder {
             for (arg, register) in [op.a, op.b].into_iter().zip(operand_registers[i]) {
                 if let Arg::Value(value) = arg
                     && register.is_none()
+                    && self.pooled[value].is_none()
                 {
                     last_use[value] = Some(i);
                 }
@@ -450,7 +476,7 @@ impl TapeBuilder {
 
             let encode = |arg: Arg, register: Option<usize>| match (arg, register) {
                 (Arg::Value(_), Some(_)) => 0,
-                (Arg::Value(value), None) => address[value],
+                (Arg::Value(value), None) => self.pooled[value].unwrap_or(address[value]),
                 (Arg::None, _) => 0,
                 (Arg::Immediate(immediate), _) => immediate,
             };
@@ -468,23 +494,11 @@ impl TapeBuilder {
             );
         }
 
-        // group the operations into runs
+        // Operations that follow each other rarely have the same opcode and
+        // flags: grouping them into runs with a common header does not pay.
         let num_ops = ops.len();
-        let mut runs = vec![];
-        let mut num_runs = 0;
-        let mut first = 0;
-        while first < num_ops {
-            let code = ops[first] & 0xFFFF;
-            let len = ops[first..]
-                .iter()
-                .take((1 << 16) - 1)
-                .take_while(|&&op| op & 0xFFFF == code)
-                .count();
-            runs.push(code | (len as u64) << 16);
-            runs.extend_from_slice(&ops[first..first + len]);
-            num_runs += 1;
-            first += len;
-        }
+        let num_runs = num_ops;
+        let runs = ops;
 
         let num_stores = self.ops.iter().filter(|op| op.code >= STORE_B).count();
         Tape {
