@@ -678,6 +678,70 @@ where
         context: &Context,
         scratch: &mut Option<Buf>,
         derived: Option<DerivedColumns>,
+    ) -> Self
+    where
+        T: Sync,
+        T::Field: Send,
+    {
+        // The CPU generates the trace randomizers while the GPU works on the
+        // trace.
+        std::thread::scope(|scope| {
+            let randomizers = scope.spawn(|| Self::host_randomizers(table));
+            let randomizers = move || randomizers.join().expect("no panic");
+            Self::new_with_randomizers(table, context, scratch, derived, randomizers)
+        })
+    }
+
+    /// The trace randomizers of all columns, and runs of neighboring columns
+    /// with equally long randomizers: the first column's index, the number of
+    /// columns, the randomizers' length, and the coefficients of the columns
+    /// of base field elements, one column after the other.
+    #[allow(clippy::type_complexity)]
+    fn host_randomizers(
+        table: &T,
+    ) -> (
+        Vec<Polynomial<'static, T::Field>>,
+        Vec<(usize, usize, usize, Vec<BFieldElement>)>,
+    ) {
+        let width = size_of::<T::Field>() / size_of::<BFieldElement>();
+        let all_randomizers = (0..T::NUM_COLUMNS)
+            .into_par_iter()
+            .map(|i| table.trace_randomizer_for_column(i).into_owned())
+            .collect::<Vec<_>>();
+        let mut runs = vec![];
+        let mut first = 0;
+        while first < T::NUM_COLUMNS {
+            let len = all_randomizers[first].coefficients().len();
+            let num_columns = all_randomizers[first..]
+                .iter()
+                .take_while(|r| r.coefficients().len() == len)
+                .count();
+            let mut run = vec![bfe!(0); num_columns * width * len];
+            for (c, randomizer) in all_randomizers[first..first + num_columns]
+                .iter()
+                .enumerate()
+            {
+                let flat = T::Field::bfe_slice(randomizer.coefficients());
+                for (i, &coefficient) in flat.iter().enumerate() {
+                    run[(c * width + i % width) * len + i / width] = coefficient;
+                }
+            }
+            runs.push((first, num_columns, len, run));
+            first += num_columns;
+        }
+        (all_randomizers, runs)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn new_with_randomizers(
+        table: &T,
+        context: &Context,
+        scratch: &mut Option<Buf>,
+        derived: Option<DerivedColumns>,
+        host_randomizers: impl FnOnce() -> (
+            Vec<Polynomial<'static, T::Field>>,
+            Vec<(usize, usize, usize, Vec<BFieldElement>)>,
+        ),
     ) -> Self {
         assert!(!table.trace_is_interpolated());
         let n = context.n();
@@ -855,29 +919,10 @@ where
         profiler!(stop "interpolate");
 
         profiler!(start "trace randomizers");
-        let all_randomizers = (0..T::NUM_COLUMNS)
-            .into_par_iter()
-            .map(|i| table.trace_randomizer_for_column(i).into_owned())
-            .collect::<Vec<_>>();
+        let (all_randomizers, runs) = host_randomizers();
         let mut randomizers = vec![];
         let mut long_randomizers = None;
-        let mut first = 0;
-        while first < T::NUM_COLUMNS {
-            let len = all_randomizers[first].coefficients().len();
-            let num_columns = all_randomizers[first..]
-                .iter()
-                .take_while(|r| r.coefficients().len() == len)
-                .count();
-            let mut run = vec![bfe!(0); num_columns * width * len];
-            for (c, randomizer) in all_randomizers[first..first + num_columns]
-                .iter()
-                .enumerate()
-            {
-                let flat = T::Field::bfe_slice(randomizer.coefficients());
-                for (i, &coefficient) in flat.iter().enumerate() {
-                    run[(c * width + i % width) * len + i / width] = coefficient;
-                }
-            }
+        for (first, num_columns, len, run) in runs {
             let run = Buf::from_slice(&run);
             if len == n {
                 // Randomizers that are as long as the trace also exist in the
@@ -900,7 +945,6 @@ where
                 long_randomizers = Some((first..first + num_columns, reversed));
             }
             randomizers.push((first * width, num_columns * width, len, run));
-            first += num_columns;
         }
         profiler!(stop "trace randomizers");
 
