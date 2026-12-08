@@ -23,7 +23,9 @@ use triton_vm::twenty_first::prelude::Polynomial;
 use crate::device::Buf;
 use crate::device::Context;
 use crate::device::DerivedColumns;
+use crate::device::DeviceMerkleTree;
 use crate::device::DeviceTable;
+use crate::device::HostBuffer;
 use crate::profiler;
 use crate::tail::DeepComponent;
 use crate::tail::DomainContext;
@@ -240,20 +242,29 @@ impl GpuProver {
             std::thread::spawn(move || master_main_table.prepare_batch_randomizers())
         };
 
+        // If not all cosets for the quotient fit next to everything else,
+        // memory is so short that whatever is not needed for a while makes
+        // room: work buffers are allocated again when they are needed, and
+        // the Merkle trees wait in host memory for the rows to be opened.
+        // That memory is set up while the GPU is busy.
+        let memory_is_short = num_cached_cosets < quotient_coset_offsets.len();
+        let mut tree_storage = Vec::new();
+        if memory_is_short {
+            let len = DeviceMerkleTree::host_len(domains.fri.len());
+            for _ in 0..2 {
+                tree_storage.push(std::thread::spawn(move || HostBuffer::new(len)));
+            }
+        }
+
         let main_merkle_tree = gpu_main_table.fri_domain_merkle_tree(
             domains.fri,
             &context,
             &mut work_main,
             &quotient_coset_offsets[..num_cached_cosets],
         );
-        // If not all cosets for the quotient fit next to everything else,
-        // memory is so short that whatever is not needed for a while makes
-        // room: work buffers are allocated again when they are needed, and
-        // the Merkle trees wait in host memory for the rows to be opened.
-        let memory_is_short = num_cached_cosets < quotient_coset_offsets.len();
         let mut main_merkle_tree = main_merkle_tree;
-        if memory_is_short {
-            main_merkle_tree.move_to_host();
+        if let Some(storage) = tree_storage.pop() {
+            main_merkle_tree.move_to_host(storage.join().expect("no panic"));
         }
         // only needed again for the quotient, if at all
         work_main = None;
@@ -311,8 +322,8 @@ impl GpuProver {
         drop(original_main_trace);
         let mut aux_merkle_tree =
             gpu_aux_table.fri_domain_merkle_tree(domains.fri, &context, &mut work_aux, &[]);
-        if memory_is_short {
-            aux_merkle_tree.move_to_host();
+        if let Some(storage) = tree_storage.pop() {
+            aux_merkle_tree.move_to_host(storage.join().expect("no panic"));
         }
         profiler!(stop "Merkle tree");
 
@@ -576,6 +587,8 @@ impl GpuProver {
         }
 
         profiler!(start "open trace leafs");
+        main_merkle_tree.restore();
+        aux_merkle_tree.restore();
         // Open leafs of zipped codewords at indicated positions
         let main_row_err = |row: Vec<_>| ProvingError::TableRowConversionError {
             expected_len: MasterMainTable::NUM_COLUMNS,

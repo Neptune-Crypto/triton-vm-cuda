@@ -219,10 +219,19 @@ fn main() {
     };
 
     // An optimized Tip5 implementation that is not part of this repository
-    // is used if it is present, or pointed to by TVM_TIP5_CUDA.
+    // is used if it is present: the one that TVM_TIP5_CUDA points to, or
+    // else a copy in the directory `private`, which git ignores, or else the
+    // one in a neighboring repository.
     println!("cargo::rerun-if-env-changed=TVM_TIP5_CUDA");
-    let tip5 = std::env::var("TVM_TIP5_CUDA")
-        .unwrap_or_else(|_| "../neptune-core/neptune-guesser/cuda/pow_solver.cu".into());
+    println!("cargo::rerun-if-changed=private");
+    let tip5 = std::env::var("TVM_TIP5_CUDA").unwrap_or_else(|_| {
+        let candidates = [
+            "private/pow_solver.cu",
+            "../neptune-core/neptune-guesser/cuda/pow_solver.cu",
+        ];
+        let existing = candidates.into_iter().find(|path| Path::new(path).exists());
+        existing.unwrap_or_default().into()
+    });
     let kernels_object = format!("{out_dir}/kernels.o");
     let mut command = nvcc();
     if !tip5.is_empty() && Path::new(&tip5).exists() {

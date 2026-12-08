@@ -1712,13 +1712,30 @@ where
 /// A Merkle tree in GPU memory, laid out like twenty-first's: the root is
 /// node 1, the children of node `i` are nodes `2i` and `2i + 1`, and the
 /// leafs are the last half of the nodes.
+/// Host memory for [`DeviceMerkleTree::move_to_host`].
+#[derive(Debug)]
+pub struct HostBuffer(Vec<u64>);
+
+impl HostBuffer {
+    /// A buffer of `len` elements whose memory is mapped already, which
+    /// takes a while: copying to it does not have to wait for that anymore.
+    pub fn new(len: usize) -> Self {
+        let mut elements = vec![0; len];
+        for element in elements.iter_mut().step_by(512) {
+            *element = std::hint::black_box(1);
+        }
+        Self(elements)
+    }
+}
+
 #[derive(Debug)]
 pub struct DeviceMerkleTree {
     nodes: Buf,
     num_leafs: usize,
 
-    /// The nodes, if they were [moved](Self::move_to_host) off the GPU.
-    host_nodes: Option<Vec<Digest>>,
+    /// The leafs and the root, while the tree is
+    /// [off the GPU](Self::move_to_host).
+    host_leafs: Option<(HostBuffer, Digest)>,
 }
 
 impl DeviceMerkleTree {
@@ -1731,7 +1748,7 @@ impl DeviceMerkleTree {
         Self {
             nodes,
             num_leafs,
-            host_nodes: None,
+            host_leafs: None,
         }
     }
 
@@ -1769,25 +1786,39 @@ impl DeviceMerkleTree {
         };
     }
 
-    /// Moves the tree to host memory, which frees its GPU memory. The tree
-    /// must have been built.
-    pub fn move_to_host(&mut self) {
-        if self.host_nodes.is_some() {
-            return;
-        }
-        let mut nodes = vec![Digest::default(); 2 * self.num_leafs];
-        self.nodes.download(flat_mut(&mut nodes));
-        self.host_nodes = Some(nodes);
+    /// The number of elements of the buffer that [`Self::move_to_host`]
+    /// wants for a tree with the given number of leafs.
+    pub fn host_len(num_leafs: usize) -> usize {
+        num_leafs * Digest::LEN
+    }
+
+    /// Frees the tree's GPU memory until the tree is
+    /// [restored](Self::restore): the leafs wait in the given buffer, the
+    /// inner nodes are computed again.
+    pub fn move_to_host(&mut self, mut storage: HostBuffer) {
+        assert!(self.host_leafs.is_none());
+        assert!(storage.0.len() >= Self::host_len(self.num_leafs));
+        let num_bytes = 8 * Self::host_len(self.num_leafs) as u64;
+        // SAFETY: both buffers hold the leafs.
+        unsafe { ffi::gpu_download(storage.0.as_mut_ptr(), self.leafs_ptr(), num_bytes) };
+        self.host_leafs = Some((storage, self.root()));
         self.nodes = Buf::new(1);
     }
 
+    /// Undoes [`Self::move_to_host`], if that happened.
+    pub fn restore(&mut self) {
+        let Some((storage, _)) = self.host_leafs.take() else {
+            return;
+        };
+        self.nodes = Buf::new_short_lived(2 * self.num_leafs * Digest::LEN);
+        let num_bytes = 8 * Self::host_len(self.num_leafs) as u64;
+        // SAFETY: both buffers hold the leafs.
+        unsafe { ffi::gpu_upload(self.leafs_ptr(), storage.0.as_ptr(), num_bytes) };
+        self.build();
+    }
+
     fn nodes(&self, node_indices: &[u64]) -> Vec<Digest> {
-        if let Some(nodes) = &self.host_nodes {
-            return node_indices
-                .iter()
-                .map(|&index| nodes[index as usize])
-                .collect();
-        }
+        assert!(self.host_leafs.is_none(), "the tree must be on the GPU");
         let indices = Buf::from_raw(node_indices);
         let gathered = Buf::new(node_indices.len() * Digest::LEN);
         // SAFETY: the buffers have the lengths the kernel assumes.
@@ -1805,6 +1836,9 @@ impl DeviceMerkleTree {
     }
 
     pub fn root(&self) -> Digest {
+        if let Some((_, root)) = &self.host_leafs {
+            return *root;
+        }
         self.nodes(&[1])[0]
     }
 
