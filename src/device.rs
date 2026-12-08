@@ -62,6 +62,23 @@ impl Arena {
         Some(self.base + 8 * offset)
     }
 
+    /// The end of the last free part that is long enough: for buffers that
+    /// are freed while buffers that were allocated after them stay, which
+    /// would leave a hole among those.
+    fn allocate_at_end(&mut self, len: usize) -> Option<usize> {
+        let position = self
+            .free
+            .iter()
+            .rposition(|&(_, part_len)| part_len >= len)?;
+        let (offset, part_len) = self.free[position];
+        if part_len == len {
+            self.free.remove(position);
+        } else {
+            self.free[position] = (offset, part_len - len);
+        }
+        Some(self.base + 8 * (offset + part_len - len))
+    }
+
     fn free(&mut self, ptr: usize, len: usize) {
         let offset = (ptr - self.base) / 8;
         let position = self
@@ -94,8 +111,6 @@ pub fn prewarm(len: usize) -> std::thread::JoinHandle<()> {
         if std::env::var("TVM_CUDA_VERBOSE").is_ok() {
             eprintln!("GPU initialized after {:?}", start.elapsed());
         }
-        // What is left to kernels' stacks, and to whoever else uses the GPU.
-        const MARGIN: usize = 3 << 29;
         let mut arena = ARENA.lock().unwrap();
         if let Some(existing) = arena.as_ref() {
             // An arena that is long enough, or still in use, stays.
@@ -112,7 +127,8 @@ pub fn prewarm(len: usize) -> std::thread::JoinHandle<()> {
         }
         // SAFETY: no preconditions.
         let actually_free = unsafe { ffi::gpu_free_bytes() as usize };
-        let len = Arena::round_up(len.min(actually_free.saturating_sub(MARGIN) / 8));
+        let actually_free = actually_free.min(memory_limit().unwrap_or(usize::MAX));
+        let len = Arena::round_up(len.min(actually_free.saturating_sub(ARENA_MARGIN) / 8));
         if len <= Arena::ALIGNMENT {
             return;
         }
@@ -145,7 +161,25 @@ pub fn free_bytes() -> usize {
         .as_ref()
         .map_or(0, |arena| 8 * arena.free_len());
     // SAFETY: no preconditions.
-    unsafe { ffi::gpu_free_bytes() as usize + arena_bytes }
+    let other_bytes = unsafe { ffi::gpu_free_bytes() as usize };
+    let other_bytes = match memory_limit() {
+        Some(_) => other_bytes.min(ARENA_MARGIN),
+        None => other_bytes,
+    };
+    other_bytes + arena_bytes
+}
+
+/// What is left to kernels' stacks, and to whoever else uses the GPU, when
+/// the arena is allocated.
+const ARENA_MARGIN: usize = 3 << 29;
+
+/// With `TVM_CUDA_MEMORY_LIMIT_GIB` set, no more than that much GPU memory
+/// is considered free, which mimics a smaller GPU. Buffers that do not fit
+/// the arena are still allocated, though: `TVM_CUDA_VERBOSE` reports them.
+fn memory_limit() -> Option<usize> {
+    let limit = std::env::var("TVM_CUDA_MEMORY_LIMIT_GIB").ok()?;
+    let limit: f64 = limit.parse().ok()?;
+    Some((limit * (1u64 << 30) as f64) as usize)
 }
 
 /// Starts the GPU in the background, which takes a moment the first time a
@@ -187,17 +221,55 @@ pub struct Buf {
 
 impl Buf {
     pub fn new(len: usize) -> Self {
+        Self::new_in_arena(len, false)
+    }
+
+    /// Like [`Self::new`], for a buffer that will be freed while buffers
+    /// that are allocated after it stay: it is put where it leaves no hole.
+    pub fn new_short_lived(len: usize) -> Self {
+        Self::new_in_arena(len, true)
+    }
+
+    fn new_in_arena(len: usize, is_short_lived: bool) -> Self {
         init();
         let capacity = Arena::round_up(len);
         if let Some(arena) = ARENA.lock().unwrap().as_mut()
-            && let Some(ptr) = arena.allocate(capacity)
+            && let Some(ptr) = if is_short_lived {
+                arena.allocate_at_end(capacity)
+            } else {
+                arena.allocate(capacity)
+            }
         {
+            if capacity >= 1 << 25 && std::env::var("TVM_CUDA_TRACE_ARENA").is_ok() {
+                eprintln!(
+                    "arena: {:.2} GiB allocated at {:.2} GiB",
+                    capacity as f64 / (1 << 27) as f64,
+                    (ptr - arena.base) as f64 / (1u64 << 30) as f64,
+                );
+            }
             return Self {
                 ptr: ptr as *mut u64,
                 len,
                 capacity,
                 is_in_arena: true,
             };
+        }
+        if std::env::var("TVM_CUDA_VERBOSE").is_ok()
+            && let Some(arena) = ARENA.lock().unwrap().as_ref()
+        {
+            eprintln!(
+                "no room in the arena for {:.2} GiB; {:.2} GiB of it are free, in {} parts",
+                capacity as f64 / (1 << 27) as f64,
+                arena.free_len() as f64 / (1 << 27) as f64,
+                arena.free.len(),
+            );
+            for &(offset, len) in &arena.free {
+                eprintln!(
+                    "  free: {:.2} GiB at {:.2} GiB",
+                    len as f64 / (1 << 27) as f64,
+                    offset as f64 / (1 << 27) as f64,
+                );
+            }
         }
         // SAFETY: plain allocation; aborts on failure.
         let ptr = unsafe { ffi::gpu_alloc(8 * capacity as u64) };
@@ -293,6 +365,13 @@ impl Drop for Buf {
         if self.is_in_arena {
             let mut arena = ARENA.lock().unwrap();
             let arena = arena.as_mut().expect("the arena outlives its buffers");
+            if self.capacity >= 1 << 25 && std::env::var("TVM_CUDA_TRACE_ARENA").is_ok() {
+                eprintln!(
+                    "arena: {:.2} GiB freed at {:.2} GiB",
+                    self.capacity as f64 / (1 << 27) as f64,
+                    (self.ptr as usize - arena.base) as f64 / (1u64 << 30) as f64,
+                );
+            }
             arena.free(self.ptr as usize, self.capacity);
         } else {
             // SAFETY: allocated by `gpu_alloc`, freed once.
@@ -858,7 +937,7 @@ where
             }
             if !derived.trace_columns_to_keep.is_empty() {
                 assert_eq!(1, width);
-                let copy = Buf::new(derived.trace_columns_to_keep.len() * n);
+                let copy = Buf::new_short_lived(derived.trace_columns_to_keep.len() * n);
                 for (position, &column) in derived.trace_columns_to_keep.iter().enumerate() {
                     // SAFETY: both buffers hold the column.
                     unsafe {
@@ -1637,6 +1716,9 @@ where
 pub struct DeviceMerkleTree {
     nodes: Buf,
     num_leafs: usize,
+
+    /// The nodes, if they were [moved](Self::move_to_host) off the GPU.
+    host_nodes: Option<Vec<Digest>>,
 }
 
 impl DeviceMerkleTree {
@@ -1644,8 +1726,13 @@ impl DeviceMerkleTree {
     /// and whose inner nodes are still to be [built](Self::build).
     pub fn new(num_leafs: usize) -> Self {
         assert!(num_leafs.is_power_of_two());
-        let nodes = Buf::new(2 * num_leafs * Digest::LEN);
-        Self { nodes, num_leafs }
+        // A tree may move to host memory while later buffers stay.
+        let nodes = Buf::new_short_lived(2 * num_leafs * Digest::LEN);
+        Self {
+            nodes,
+            num_leafs,
+            host_nodes: None,
+        }
     }
 
     pub fn from_leafs(leafs: &[Digest]) -> Self {
@@ -1682,7 +1769,25 @@ impl DeviceMerkleTree {
         };
     }
 
+    /// Moves the tree to host memory, which frees its GPU memory. The tree
+    /// must have been built.
+    pub fn move_to_host(&mut self) {
+        if self.host_nodes.is_some() {
+            return;
+        }
+        let mut nodes = vec![Digest::default(); 2 * self.num_leafs];
+        self.nodes.download(flat_mut(&mut nodes));
+        self.host_nodes = Some(nodes);
+        self.nodes = Buf::new(1);
+    }
+
     fn nodes(&self, node_indices: &[u64]) -> Vec<Digest> {
+        if let Some(nodes) = &self.host_nodes {
+            return node_indices
+                .iter()
+                .map(|&index| nodes[index as usize])
+                .collect();
+        }
         let indices = Buf::from_raw(node_indices);
         let gathered = Buf::new(node_indices.len() * Digest::LEN);
         // SAFETY: the buffers have the lengths the kernel assumes.

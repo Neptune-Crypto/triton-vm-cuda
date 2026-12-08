@@ -246,10 +246,17 @@ impl GpuProver {
             &mut work_main,
             &quotient_coset_offsets[..num_cached_cosets],
         );
-        if num_cached_cosets == quotient_coset_offsets.len() {
-            // only needed again for opening rows
-            work_main = None;
+        // If not all cosets for the quotient fit next to everything else,
+        // memory is so short that whatever is not needed for a while makes
+        // room: work buffers are allocated again when they are needed, and
+        // the Merkle trees wait in host memory for the rows to be opened.
+        let memory_is_short = num_cached_cosets < quotient_coset_offsets.len();
+        let mut main_merkle_tree = main_merkle_tree;
+        if memory_is_short {
+            main_merkle_tree.move_to_host();
         }
+        // only needed again for the quotient, if at all
+        work_main = None;
         profiler!(stop "Merkle tree");
 
         profiler!(start "Fiat-Shamir" ("hash"));
@@ -302,8 +309,11 @@ impl GpuProver {
             Some(derived_aux_columns),
         );
         drop(original_main_trace);
-        let aux_merkle_tree =
+        let mut aux_merkle_tree =
             gpu_aux_table.fri_domain_merkle_tree(domains.fri, &context, &mut work_aux, &[]);
+        if memory_is_short {
+            aux_merkle_tree.move_to_host();
+        }
         profiler!(stop "Merkle tree");
 
         // The CPU's copy of the auxiliary table is not needed anymore.
@@ -345,6 +355,9 @@ impl GpuProver {
         // The auxiliary table's work buffer is only needed again for opening
         // rows. If memory is short, so are the main table's cached cosets.
         work_aux = None;
+        if memory_is_short {
+            work_main = None;
+        }
         let fri_domain_codeword_bytes = domains.fri.len() * size_of::<XFieldElement>();
         let merkle_tree_bytes = 2 * domains.fri.len() * size_of::<Digest>();
         let tail_bytes = 8 * fri_domain_codeword_bytes + 3 * merkle_tree_bytes + (1 << 28);

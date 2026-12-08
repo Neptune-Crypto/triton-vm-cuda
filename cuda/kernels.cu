@@ -1116,12 +1116,18 @@ static void ntt_dif_smem(u64 *data, u64 ncols, int log_n, int lm, int log_g, con
 
 // The layers per pass of the shared-memory NTT: the first pass works on
 // contiguous elements, the others on groups of elements that are far apart.
-static int smem_passes(int log_n, int *layers) {
+static int smem_passes(int log_n, u64 ncols, int *layers) {
     const int MAX_FIRST = 11, LATER = 10;
+    // Whole tables are too large for anything but the fewest passes.
+    if (log_n == MAX_FIRST + LATER + 1 && (ncols << log_n) >= (1ull << 28)) {
+        layers[0] = MAX_FIRST + 1;
+        layers[1] = LATER;
+        return 2;
+    }
     // Three passes of similar length beat a short pass followed by two long
     // ones, whose elements are far apart: shorter passes can work on longer
     // runs of neighboring elements.
-    if (log_n > MAX_FIRST + LATER && log_n <= 24) {
+    if (log_n > MAX_FIRST + LATER && log_n <= 16 + MAX_FIRST) {
         layers[0] = log_n - 16;
         layers[1] = 8;
         layers[2] = 8;
@@ -1196,7 +1202,7 @@ void gpu_ntt(u64 *data, u64 ncols, int log_n, const u64 *tw, int max_radix) {
 int gpu_ntt_first_radix(int log_n, int max_radix) {
     if (max_radix == 0) {
         int layers[8];
-        smem_passes(log_n, layers);
+        smem_passes(log_n, 1, layers);
         return layers[0];
     }
     int R = log_n % max_radix;
@@ -1223,7 +1229,7 @@ void gpu_ntt_dit(const u64 *src, u64 *data, u64 ncols, int log_n, const u64 *tw,
                  const u64 *hi, int max_radix) {
     if (max_radix == 0 && log_n > 0) {
         int layers[8];
-        int num_passes = smem_passes(log_n, layers);
+        int num_passes = smem_passes(log_n, ncols, layers);
         int lm = 0;
         for (int pass = 0; pass < num_passes; pass++) {
             int K = layers[pass];
@@ -1278,7 +1284,7 @@ void gpu_ntt_dit(const u64 *src, u64 *data, u64 ncols, int log_n, const u64 *tw,
 void gpu_ntt_dif(u64 *data, u64 ncols, int log_n, const u64 *tw, u64 scale) {
     if (log_n == 0) abort();
     int layers[8];
-    int num_passes = smem_passes(log_n, layers);
+    int num_passes = smem_passes(log_n, ncols, layers);
     // the layers are undone from the last to the first
     int lm = log_n;
     for (int pass = num_passes - 1; pass >= 0; pass--) {
