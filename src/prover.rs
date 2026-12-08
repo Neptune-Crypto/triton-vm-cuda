@@ -3,7 +3,6 @@
 //! With the same randomness seed, the proof is identical to the CPU prover's.
 
 use itertools::Itertools;
-use ndarray::ArrayView2;
 use triton_vm::aet::AlgebraicExecutionTrace;
 use triton_vm::challenges::Challenges;
 use triton_vm::error::ProvingError;
@@ -17,6 +16,7 @@ use triton_vm::stark::ProverDomains;
 use triton_vm::table::RandQuotientSegments;
 use triton_vm::table::master_table::MasterAuxTable;
 use triton_vm::table::master_table::MasterMainTable;
+use triton_vm::table::master_table::MasterTable;
 use triton_vm::twenty_first::math::traits::ModPowU32;
 use triton_vm::twenty_first::prelude::Polynomial;
 
@@ -80,6 +80,32 @@ impl GpuProver {
         free.saturating_sub(coset_bytes) / coset_bytes
     }
 
+    /// Report where the main table that the GPU created differs from the
+    /// CPU's, column by column.
+    fn compare_original_main_tables(expected: &MasterMainTable, actual: &Buf) {
+        let expected = expected.trace_table();
+        let n = expected.nrows();
+        let num_columns = triton_vm::air::table::U32_TABLE_END;
+        let mut actual_table = vec![bfe!(0); num_columns * n];
+        actual.download(&mut actual_table);
+        let mut num_differing_columns = 0;
+        for (column, actual) in actual_table.chunks(n).enumerate() {
+            let expected = expected.column(column);
+            let differences = (0..n).filter(|&row| expected[row] != actual[row]);
+            let differences = differences.collect::<Vec<_>>();
+            if let Some(&row) = differences.first() {
+                num_differing_columns += 1;
+                eprintln!(
+                    "main column {column}: {} rows differ, first is row {row}: expected {}, got {}",
+                    differences.len(),
+                    expected[row],
+                    actual[row],
+                );
+            }
+        }
+        eprintln!("created main table: {num_differing_columns} of {num_columns} columns differ");
+    }
+
     pub fn prove(
         self,
         claim: &Claim,
@@ -124,31 +150,13 @@ impl GpuProver {
 
         profiler!(start "main tables");
         profiler!(start "create" ("gen"));
-        // The columns of the degree-lowering table are filled on the GPU: the
-        // CPU's table does not have them. Every original table is uploaded
-        // as soon as it is filled and padded, while the CPU is still busy with
-        // the other tables.
+        // The original tables are built on the GPU, from the execution trace,
+        // and the columns of the degree-lowering table are filled there, too:
+        // the CPU's table has no trace.
         //
-        // With TVM_DEBUG_CHECK_DERIVED, the CPU fills the derived columns,
+        // With TVM_DEBUG_CHECK_DERIVED, the CPU creates the entire table,
         // too, and the two are compared.
         let debug_check = std::env::var("TVM_DEBUG_CHECK_DERIVED").is_ok();
-        let prewarming = std::sync::Mutex::new(prewarming);
-        let wait_for_gpu = || {
-            if let Some(prewarming) = prewarming.lock().unwrap().take() {
-                prewarming.join().expect("GPU must be available");
-            }
-        };
-        let uploaded_main_table = std::sync::OnceLock::new();
-        let upload_table = |columns: std::ops::Range<usize>, table: ArrayView2<BFieldElement>| {
-            let uploaded_main_table = uploaded_main_table.get_or_init(|| {
-                wait_for_gpu();
-                Buf::new(main_table_len)
-            });
-            let elements = table
-                .as_slice_memory_order()
-                .expect("tables must be contiguous");
-            uploaded_main_table.upload_at(columns.start * domains.trace.len(), elements);
-        };
         let master_main_table = if debug_check {
             let mut master_main_table = MasterMainTable::new(
                 aet,
@@ -159,15 +167,25 @@ impl GpuProver {
             master_main_table.pad();
             master_main_table
         } else {
-            MasterMainTable::new_padded_without_derived_columns(
+            MasterMainTable::new_without_trace_table(
                 aet,
                 domains,
                 self.parameters.num_trace_randomizers,
                 self.randomness_seed,
-                &upload_table,
             )
         };
-        let uploaded_main_table = uploaded_main_table.into_inner();
+        let mut prewarming = prewarming;
+        let mut wait_for_gpu = || {
+            if let Some(prewarming) = prewarming.take() {
+                prewarming.join().expect("GPU must be available");
+            }
+        };
+        let uploaded_main_table =
+            crate::create::main_table(aet, domains.trace.len(), main_table_len, &mut wait_for_gpu);
+        if debug_check {
+            Self::compare_original_main_tables(&master_main_table, &uploaded_main_table);
+        }
+        let uploaded_main_table = Some(uploaded_main_table);
         profiler!(stop "create");
 
         let master_main_table = std::sync::Arc::new(master_main_table);

@@ -1,5 +1,6 @@
 //! CUDA prover for Triton VM.
 
+pub mod create;
 pub mod device;
 pub mod extension;
 pub mod ffi;

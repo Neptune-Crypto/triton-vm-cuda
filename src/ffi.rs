@@ -248,6 +248,90 @@ unsafe extern "C" {
         initials: *const u64,
         aux: *mut u64,
     );
+    pub fn gpu_tab_keys(
+        trace: *const u64,
+        rows: u64,
+        width: u64,
+        column: u64,
+        len: u64,
+        out: *mut u64,
+    );
+    pub fn gpu_tab_stable_argsort(keys: *const u64, len: u64, perm: *mut u64);
+    pub fn gpu_tab_groups(keys: *const u64, perm: *const u64, len: u64, groups: *mut u64) -> u64;
+    pub fn gpu_tab_clock_jump_differences(
+        keys: *const u64,
+        clocks: *const u64,
+        perm: *const u64,
+        len: u64,
+        num_real: u64,
+        counts: *mut u64,
+    );
+    pub fn gpu_tab_processor(
+        trace: *const u64,
+        rows: u64,
+        n: u64,
+        counts: *const u64,
+        out: *mut u64,
+    );
+    pub fn gpu_tab_op_stack(trace: *const u64, perm: *const u64, rows: u64, n: u64, out: *mut u64);
+    pub fn gpu_tab_ram(trace: *const u64, perm: *const u64, rows: u64, n: u64, out: *mut u64);
+    pub fn gpu_tab_ram_bezout(
+        groups: *const u64,
+        rows: u64,
+        num_groups: u64,
+        coefficients_0: *const u64,
+        coefficients_1: *const u64,
+        n: u64,
+        out: *mut u64,
+    );
+    pub fn gpu_tab_jump_stack(
+        trace: *const u64,
+        perm: *const u64,
+        rows: u64,
+        n: u64,
+        out: *mut u64,
+    );
+    pub fn gpu_tab_program(
+        words: *const u64,
+        multiplicities: *const u64,
+        program_len: u64,
+        padded_program_len: u64,
+        inverses: *const u64,
+        n: u64,
+        out: *mut u64,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_tab_hash(
+        trace: *const u64,
+        width: u64,
+        program_hash_rows: u64,
+        sponge_rows: u64,
+        hash_rows: u64,
+        padding_row: *const u64,
+        n: u64,
+        out: *mut u64,
+    );
+    pub fn gpu_tab_cascade(
+        limbs: *const u64,
+        multiplicities: *const u64,
+        rows: u64,
+        lookup: *const u64,
+        n: u64,
+        out: *mut u64,
+    );
+    pub fn gpu_tab_lookup(multiplicities: *const u64, lookup: *const u64, n: u64, out: *mut u64);
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_tab_u32(
+        opcodes: *const u64,
+        lhs: *const u64,
+        rhs: *const u64,
+        multiplicities: *const u64,
+        starts: *const u64,
+        num_entries: u64,
+        rows: u64,
+        n: u64,
+        out: *mut u64,
+    );
     pub fn gpu_gather_rows(
         table: *const u64,
         ncols: u64,

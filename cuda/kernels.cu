@@ -765,6 +765,8 @@ __global__ void k_combine_randomized(const u64 *sums_0, const u64 *sums_1, const
 
 #include "extension.cuh"
 
+#include "tables.cuh"
+
 // Row `rows[k]` of a column-major table, for all `k`, row-major.
 __global__ void k_gather_rows(const u64 *table, u64 ncols, u64 n, const u64 *rows, u64 num_rows,
                               u64 *out) {
@@ -1362,6 +1364,96 @@ void gpu_ext_affine_apply(const u64 *columns, u64 num_columns, u64 n, u64 chunk_
                           const u64 *prefixes, const u64 *initials, u64 *aux) {
     k_ext_affine_apply<<<grid(num_columns * n), 256>>>(columns, num_columns, n, chunk_len, prefixes,
                                                        initials, aux);
+    CHK(cudaDeviceSynchronize());
+}
+// ---- creation of the main table; see tables.cuh ----
+void gpu_tab_keys(const u64 *trace, u64 rows, u64 width, u64 column, u64 len, u64 *out) {
+    if (len == 0) return;
+    k_tab_keys<<<grid(len), 256>>>(trace, rows, width, column, len, out);
+    CHK(cudaDeviceSynchronize());
+}
+// perm = the indices of the keys in ascending order of the keys; equal keys
+// keep their order.
+void gpu_tab_stable_argsort(const u64 *keys, u64 len, u64 *perm) {
+    if (len == 0) return;
+    thrust::device_ptr<u64> device_perm(perm);
+    thrust::sequence(thrust::device, device_perm, device_perm + len);
+    u64 *sorted_keys;
+    CHK(cudaMalloc(&sorted_keys, len * 8));
+    CHK(cudaMemcpy(sorted_keys, keys, len * 8, cudaMemcpyDeviceToDevice));
+    thrust::device_ptr<u64> device_keys(sorted_keys);
+    thrust::stable_sort_by_key(thrust::device, device_keys, device_keys + len, device_perm);
+    CHK(cudaFree(sorted_keys));
+    CHK(cudaDeviceSynchronize());
+}
+// groups[r] = the number of the group of equal keys that sorted row `r` is
+// in, counting from 0. Returns the number of groups.
+u64 gpu_tab_groups(const u64 *keys, const u64 *perm, u64 len, u64 *groups) {
+    if (len == 0) return 0;
+    k_tab_group_flags<<<grid(len), 256>>>(keys, perm, len, groups);
+    thrust::device_ptr<u64> device_groups(groups);
+    thrust::inclusive_scan(thrust::device, device_groups, device_groups + len, device_groups);
+    u64 last_group;
+    CHK(cudaMemcpy(&last_group, groups + len - 1, 8, cudaMemcpyDeviceToHost));
+    return last_group + 1;
+}
+void gpu_tab_clock_jump_differences(const u64 *keys, const u64 *clocks, const u64 *perm, u64 len,
+                                    u64 num_real, u64 *counts) {
+    if (len == 0) return;
+    k_tab_clock_jump_differences<<<grid(len), 256>>>(keys, clocks, perm, len, num_real,
+                                                     (unsigned long long *)counts);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_tab_processor(const u64 *trace, u64 rows, u64 n, const u64 *counts, u64 *out) {
+    k_tab_processor<<<grid(n * PROCESSOR_WIDTH), 256>>>(trace, rows, n, counts, out);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_tab_op_stack(const u64 *trace, const u64 *perm, u64 rows, u64 n, u64 *out) {
+    k_tab_op_stack<<<grid(n * OP_STACK_WIDTH), 256>>>(trace, perm, rows, n, out);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_tab_ram(const u64 *trace, const u64 *perm, u64 rows, u64 n, u64 *out) {
+    k_tab_ram<<<grid(n), 256>>>(trace, perm, rows, n, out);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_tab_ram_bezout(const u64 *groups, u64 rows, u64 num_groups, const u64 *coefficients_0,
+                        const u64 *coefficients_1, u64 n, u64 *out) {
+    k_tab_ram_bezout<<<grid(n), 256>>>(groups, rows, num_groups, coefficients_0, coefficients_1, n,
+                                       out);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_tab_jump_stack(const u64 *trace, const u64 *perm, u64 rows, u64 n, u64 *out) {
+    k_tab_jump_stack<<<grid(n), 256>>>(trace, perm, rows, n, out);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_tab_program(const u64 *words, const u64 *multiplicities, u64 program_len,
+                     u64 padded_program_len, const u64 *inverses, u64 n, u64 *out) {
+    k_tab_program<<<grid(n), 256>>>(words, multiplicities, program_len, padded_program_len,
+                                    inverses, n, out);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_tab_hash(const u64 *trace, u64 width, u64 program_hash_rows, u64 sponge_rows,
+                  u64 hash_rows, const u64 *padding_row, u64 n, u64 *out) {
+    k_tab_hash<<<grid(n * width), 256>>>(trace, width, program_hash_rows, sponge_rows, hash_rows,
+                                         padding_row, n, out);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_tab_cascade(const u64 *limbs, const u64 *multiplicities, u64 rows, const u64 *lookup,
+                     u64 n, u64 *out) {
+    k_tab_cascade<<<grid(n), 256>>>(limbs, multiplicities, rows, lookup, n, out);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_tab_lookup(const u64 *multiplicities, const u64 *lookup, u64 n, u64 *out) {
+    k_tab_lookup<<<grid(n), 256>>>(multiplicities, lookup, n, out);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_tab_u32(const u64 *opcodes, const u64 *lhs, const u64 *rhs, const u64 *multiplicities,
+                 const u64 *starts, u64 num_entries, u64 rows, u64 n, u64 *out) {
+    if (num_entries > 0)
+        k_tab_u32<<<grid(num_entries), 256>>>(opcodes, lhs, rhs, multiplicities, starts,
+                                              num_entries, n, out);
+    k_tab_u32_padding<<<grid(n), 256>>>(rows, n, out);
+    CHK(cudaGetLastError());
     CHK(cudaDeviceSynchronize());
 }
 void gpu_gather_rows(const u64 *table, u64 ncols, u64 n, const u64 *rows, u64 num_rows, u64 *out) {
