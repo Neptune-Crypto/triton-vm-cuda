@@ -159,14 +159,16 @@ unsafe extern "C" {
         out: *mut u64,
     );
     #[allow(clippy::too_many_arguments)]
-    pub fn gpu_sparse_coset_eval(
+    pub fn gpu_sparse_eval(
         coefs: *const u64,
         ncols: u64,
         log_n: i32,
+        num_cosets: i32,
         hi: *const u64,
         tw: *const u64,
         weights: *const u64,
         residues: *const u32,
+        starts: *const u32,
         num_points: i32,
         chunk_blocks: u64,
         scratch: *mut u64,

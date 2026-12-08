@@ -1022,40 +1022,43 @@ where
         }
     }
 
-    /// The values of all columns in the points of the coset of the trace
-    /// domain with the given offset that have the given indices, row-major,
-    /// without evaluating the columns on the entire coset.
-    fn evaluate_in_points_of_coset(
+    /// The values of all columns in the points of the given domain that have
+    /// the given indices, row-major, without evaluating the columns on any
+    /// entire coset of the trace domain. The domain is the union of cosets
+    /// of the trace domain, which has at least 32 points.
+    fn evaluate_in_points(
         &self,
-        offset: BFieldElement,
+        domain: ArithmeticDomain,
         point_indices: &[u64],
         context: &Context,
     ) -> Vec<BFieldElement> {
         const LOG_BLOCK_LEN: usize = 5;
-        const MAX_POINTS: usize = 32;
+        const MAX_POINTS: usize = 128;
         const MAX_CHUNK_BLOCKS: usize = 128;
 
         let n = context.n();
+        let width = Self::WIDTH;
+        let num_cosets = domain.len() / n;
+        assert!(context.log_n >= LOG_BLOCK_LEN);
         let log_num_blocks = context.log_n - LOG_BLOCK_LEN;
         let num_blocks = 1 << log_num_blocks;
         let chunk_blocks = MAX_CHUNK_BLOCKS.min(num_blocks);
         let num_chunks = num_blocks / chunk_blocks;
-        let generator = self.trace_domain.generator();
 
-        // Modulo `X^n - offset^n`, the randomized interpolant is the
-        // interpolant plus `zerofier` times the randomizer.
-        let zerofier = offset.mod_pow_u64(n as u64) - bfe!(1);
-        self.add_randomizers(zerofier, context);
-
-        let hi = Buf::new(1 << LOG_BLOCK_LEN);
-        // SAFETY: the buffer has the length the kernel assumes.
-        unsafe {
-            ffi::gpu_powers_bitrev(
-                hi.as_ptr(),
-                LOG_BLOCK_LEN as i32,
-                log_num_blocks as i32,
-                offset.raw_u64(),
-            );
+        // Point `i` of the domain is point `i / num_cosets` of coset
+        // `i % num_cosets`.
+        let hi = Buf::new(num_cosets << LOG_BLOCK_LEN);
+        for coset in 0..num_cosets {
+            let offset = domain.offset() * domain.generator().mod_pow_u64(coset as u64);
+            // SAFETY: the buffer has the length the kernel assumes.
+            unsafe {
+                ffi::gpu_powers_bitrev(
+                    hi.as_ptr().add(coset << LOG_BLOCK_LEN),
+                    LOG_BLOCK_LEN as i32,
+                    log_num_blocks as i32,
+                    offset.raw_u64(),
+                );
+            }
         }
 
         let mut rows = vec![bfe!(0); point_indices.len() * self.num_base_columns];
@@ -1063,10 +1066,22 @@ where
             .chunks(MAX_POINTS)
             .zip(rows.chunks_mut(MAX_POINTS * self.num_base_columns));
         for (point_indices, rows) in batches {
+            // The kernel wants the points sorted by coset.
             let num_points = point_indices.len();
+            let mut order = (0..num_points).collect::<Vec<_>>();
+            order.sort_by_key(|&p| point_indices[p] % num_cosets as u64);
+            let sorted_indices = order.iter().map(|&p| point_indices[p]).collect::<Vec<_>>();
+            let starts = (0..=num_cosets as u64)
+                .map(|coset| {
+                    sorted_indices.partition_point(|&index| index % (num_cosets as u64) < coset)
+                })
+                .collect::<Vec<_>>();
+            let points = sorted_indices
+                .iter()
+                .map(|&index| domain.offset() * domain.generator().mod_pow_u64(index))
+                .collect::<Vec<_>>();
             let weights = Buf::new(num_points * num_blocks);
-            for (p, &k) in point_indices.iter().enumerate() {
-                let point = offset * generator.mod_pow_u64(k);
+            for (p, point) in points.iter().enumerate() {
                 // SAFETY: the buffer holds `num_blocks` elements per point.
                 unsafe {
                     ffi::gpu_powers_bitrev(
@@ -1077,43 +1092,94 @@ where
                     );
                 }
             }
-            // two 32-bit residues per word
-            let residues = point_indices
-                .chunks(2)
-                .map(|pair| {
-                    let residue = |k: u64| k % (1 << LOG_BLOCK_LEN);
-                    residue(pair[0]) | (pair.get(1).map_or(0, |&k| residue(k)) << 32)
-                })
-                .collect::<Vec<_>>();
-            let residues = Buf::from_raw(&residues);
-            let scratch = Buf::new(self.num_base_columns * num_chunks * num_points);
-            let values = Buf::new(self.num_base_columns * num_points);
-            // SAFETY: the buffers have the lengths the kernel assumes.
-            unsafe {
-                ffi::gpu_sparse_coset_eval(
-                    self.coefficients.as_ptr(),
-                    self.num_base_columns as u64,
-                    context.log_n as i32,
-                    hi.as_ptr(),
-                    context.twiddles.as_ptr(),
-                    weights.as_ptr(),
-                    residues.as_ptr().cast(),
-                    num_points as i32,
-                    chunk_blocks as u64,
-                    scratch.as_ptr(),
-                    values.as_ptr(),
-                );
-            }
-            let mut column_major = vec![bfe!(0); self.num_base_columns * num_points];
-            values.download(&mut column_major);
-            for (p, row) in rows.chunks_mut(self.num_base_columns).enumerate() {
-                for (c, cell) in row.iter_mut().enumerate() {
-                    *cell = column_major[c * num_points + p];
-                }
-            }
-        }
+            // two 32-bit numbers per word
+            let pack = |numbers: Vec<u64>| {
+                let words = numbers
+                    .chunks(2)
+                    .map(|pair| pair[0] | (pair.get(1).copied().unwrap_or(0) << 32))
+                    .collect::<Vec<_>>();
+                Buf::from_raw(&words)
+            };
+            let residue = |index: u64| (index / num_cosets as u64) % (1 << LOG_BLOCK_LEN);
+            let residues = pack(sorted_indices.iter().map(|&index| residue(index)).collect());
+            let starts = pack(starts.iter().map(|&start| start as u64).collect());
 
-        self.add_randomizers(-zerofier, context);
+            // column-major: the value of column `c` in point `p` is at
+            // `c * num_points + p`
+            let evaluate = |coefficients: &Buf, num_columns: usize| {
+                let scratch = Buf::new(num_columns * num_chunks * num_points);
+                let values = Buf::new(num_columns * num_points);
+                // SAFETY: the buffers have the lengths the kernel assumes.
+                unsafe {
+                    ffi::gpu_sparse_eval(
+                        coefficients.as_ptr(),
+                        num_columns as u64,
+                        context.log_n as i32,
+                        num_cosets as i32,
+                        hi.as_ptr(),
+                        context.twiddles.as_ptr(),
+                        weights.as_ptr(),
+                        residues.as_ptr().cast(),
+                        starts.as_ptr().cast(),
+                        num_points as i32,
+                        chunk_blocks as u64,
+                        scratch.as_ptr(),
+                        values.as_ptr(),
+                    );
+                }
+                let mut host_values = vec![bfe!(0); num_columns * num_points];
+                values.download(&mut host_values);
+                host_values
+            };
+            let interpolants = evaluate(&self.coefficients, self.num_base_columns);
+            // Randomizers that are as long as the trace are evaluated like
+            // the interpolants, the short ones on the CPU.
+            let long_randomizers = self
+                .long_randomizers
+                .as_ref()
+                .map(|(columns, coefficients)| {
+                    (columns, evaluate(coefficients, columns.len() * width))
+                });
+
+            // The randomized interpolant is the interpolant plus the trace
+            // zerofier times the randomizer.
+            let zerofiers = points
+                .iter()
+                .map(|point| point.mod_pow_u64(n as u64) - bfe!(1))
+                .collect::<Vec<_>>();
+            let position_in_order = {
+                let mut positions = vec![0; num_points];
+                for (sorted_position, &p) in order.iter().enumerate() {
+                    positions[p] = sorted_position;
+                }
+                positions
+            };
+            rows.par_chunks_mut(self.num_base_columns)
+                .zip(position_in_order)
+                .for_each(|(row, p)| {
+                    for (c, cell) in row.iter_mut().enumerate() {
+                        let column = c / width;
+                        let randomizer = match &long_randomizers {
+                            Some((columns, values)) if columns.contains(&column) => {
+                                values[(c - columns.start * width) * num_points + p]
+                            }
+                            _ => {
+                                let coefficients = self.host_randomizers[column].coefficients();
+                                let coefficients = T::Field::bfe_slice(coefficients);
+                                coefficients
+                                    .iter()
+                                    .skip(c % width)
+                                    .step_by(width)
+                                    .rev()
+                                    .fold(bfe!(0), |value, &coefficient| {
+                                        value * points[p] + coefficient
+                                    })
+                            }
+                        };
+                        *cell = interpolants[c * num_points + p] + zerofiers[p] * randomizer;
+                    }
+                });
+        }
         rows
     }
 
@@ -1435,12 +1501,41 @@ where
         let coset_offset = |coset_index: usize| {
             fri_domain.offset() * fri_domain.generator().mod_pow_u64(coset_index as u64)
         };
+        let is_cached = |index: usize| self.coset_is_cached(coset_offset(index % num_cosets));
+        let mut rows = vec![vec![]; row_indices.len()];
+        let mut set_rows = |positions: &[usize], elements: &[BFieldElement]| {
+            for (&position, row) in positions.iter().zip(elements.chunks(self.num_base_columns)) {
+                let mut typed_row = vec![T::Field::from(bfe!(0)); T::NUM_COLUMNS];
+                flat_mut(&mut typed_row).copy_from_slice(row);
+                rows[position] = typed_row;
+            }
+        };
+
+        // Rows on cosets whose values are at hand are looked up; all others
+        // are evaluated point by point, if the domain allows for that.
+        let evaluates_in_points =
+            context.log_n >= 5 && std::env::var("TVM_CUDA_FULL_COSET_OPENING").is_err();
+        if evaluates_in_points {
+            let (positions, point_indices): (Vec<_>, Vec<_>) = row_indices
+                .iter()
+                .enumerate()
+                .filter(|&(_, &i)| !is_cached(i))
+                .map(|(position, &i)| (position, i as u64))
+                .unzip();
+            if !positions.is_empty() {
+                let elements = self.evaluate_in_points(fri_domain, &point_indices, context);
+                set_rows(&positions, &elements);
+            }
+        }
+        // Cosets whose values are at hand come first: evaluating a table on
+        // another coset takes their memory.
         let (cached, uncached): (Vec<_>, Vec<_>) = (0..num_cosets)
             .partition(|&coset_index| self.coset_is_cached(coset_offset(coset_index)));
-
-        let use_full_cosets = std::env::var("TVM_CUDA_FULL_COSET_OPENING").is_ok();
-        let mut rows = vec![vec![]; row_indices.len()];
         for coset_index in cached.into_iter().chain(uncached) {
+            let offset = coset_offset(coset_index);
+            if evaluates_in_points && !self.coset_is_cached(offset) {
+                continue;
+            }
             // Point `i` of the FRI domain is point `i / num_cosets` of coset
             // `i % num_cosets`.
             let (positions, coset_rows): (Vec<_>, Vec<_>) = row_indices
@@ -1452,57 +1547,29 @@ where
             if positions.is_empty() {
                 continue;
             }
-
-            let offset = coset_offset(coset_index);
-            let elements = if self.coset_is_cached(offset) {
-                let values = self.coset(offset, context, work);
-                let coset_rows = Buf::from_raw(&coset_rows);
-                let gathered = Buf::new(positions.len() * self.num_base_columns);
-                // SAFETY: the buffers have the lengths the kernel assumes.
-                unsafe {
-                    ffi::gpu_gather_rows(
-                        values,
-                        self.num_base_columns as u64,
-                        n as u64,
-                        coset_rows.as_ptr(),
-                        positions.len() as u64,
-                        gathered.as_ptr(),
-                    );
-                }
-                let mut elements = vec![bfe!(0); gathered.len()];
-                gathered.download(&mut elements);
-                elements
-            } else if context.log_n >= 5 && !use_full_cosets {
-                self.evaluate_in_points_of_coset(offset, &coset_rows, context)
-            } else {
+            if !self.coset_is_cached(offset) {
+                // makes room for the work buffer
                 self.cached_cosets.clear();
-                let values = self.coset(offset, context, work);
-                let coset_rows = Buf::from_raw(&coset_rows);
-                let gathered = Buf::new(positions.len() * self.num_base_columns);
-                // SAFETY: the buffers have the lengths the kernel assumes.
-                unsafe {
-                    ffi::gpu_gather_rows(
-                        values,
-                        self.num_base_columns as u64,
-                        n as u64,
-                        coset_rows.as_ptr(),
-                        positions.len() as u64,
-                        gathered.as_ptr(),
-                    );
-                }
-                let mut elements = vec![bfe!(0); gathered.len()];
-                gathered.download(&mut elements);
-                elements
-            };
-            for (position, row) in positions
-                .into_iter()
-                .zip(elements.chunks(self.num_base_columns))
-            {
-                let mut typed_row = vec![T::Field::from(bfe!(0)); T::NUM_COLUMNS];
-                flat_mut(&mut typed_row).copy_from_slice(row);
-                rows[position] = typed_row;
             }
+            let values = self.coset(offset, context, work);
+            let coset_rows = Buf::from_raw(&coset_rows);
+            let gathered = Buf::new(positions.len() * self.num_base_columns);
+            // SAFETY: the buffers have the lengths the kernel assumes.
+            unsafe {
+                ffi::gpu_gather_rows(
+                    values,
+                    self.num_base_columns as u64,
+                    n as u64,
+                    coset_rows.as_ptr(),
+                    positions.len() as u64,
+                    gathered.as_ptr(),
+                );
+            }
+            let mut elements = vec![bfe!(0); gathered.len()];
+            gathered.download(&mut elements);
+            set_rows(&positions, &elements);
         }
+        drop(set_rows);
         self.cached_cosets.clear();
         rows
     }

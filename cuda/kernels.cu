@@ -669,27 +669,30 @@ __global__ void k_weighted_sum_columns(const u64 *coefs, u64 ncols, u64 n, const
     out[2 * n + p] = acc.c2;
 }
 
-// The values of all columns' polynomials in a few points of a coset of the
-// trace domain, without evaluating them on the entire coset.
+// The values of all columns' polynomials in a few points of several cosets
+// of the trace domain, without evaluating them on entire cosets.
 //
-// Let the coset's offset be γ and the points γ·ω^k. A column's coefficients
+// Let a coset's offset be γ and its points γ·ω^k. A column's coefficients
 // are in bit-reversed order, so the 32 coefficients of block `t` belong to the
 // powers x^(e + (n/32)·j) for j < 32, where `e` is `t` with its bits reversed.
 // With y = x^(n/32), the block contributes x^e · g_t(y) for the polynomial
 // g_t that has the block's coefficients. In the coset's points, y only
-// takes the 32 values γ^(n/32)·ω_32^r: one small transform per block gives
-// g_t in all of them. What remains per point is one multiplication per
-// block.
+// takes the 32 values γ^(n/32)·ω_32^r: one small transform per block and
+// coset gives g_t in all of them. What remains per point is one
+// multiplication per block. All cosets are handled in one pass over the
+// coefficients.
 //
-// `hi[u]` is γ^(n/32) to the power of the bit-reversed `u`; `tw` holds the
-// powers of ω; `weights[p][t]` is point `p` to the power of the bit-reversed
-// `t`; `residues[p]` is `k mod 32` of point `p`. A thread handles
-// `chunk_blocks` blocks of a column:
+// `hi[32·s + u]` is γ^(n/32) to the power of the bit-reversed `u` for coset
+// `s`; `tw` holds the powers of ω; the points are sorted by coset, and those
+// of coset `s` are `starts[s]` to `starts[s + 1] - 1`; `weights[p][t]` is
+// point `p` to the power of the bit-reversed `t`; `residues[p]` is `k mod 32`
+// of point `p`. A thread handles `chunk_blocks` blocks of a column:
 // out[(c * num_chunks + chunk) * num_points + p] is the chunk's contribution.
-#define SPARSE_MAX_POINTS 32
-__global__ void k_sparse_coset_eval(const u64 *coefs, u64 ncols, int log_n, const u64 *hi,
-                                    const u64 *tw, const u64 *weights, const u32 *residues,
-                                    int num_points, u64 chunk_blocks, u64 *out) {
+#define SPARSE_MAX_POINTS 128
+__global__ void k_sparse_eval(const u64 *coefs, u64 ncols, int log_n, int num_cosets,
+                              const u64 *hi, const u64 *tw, const u64 *weights,
+                              const u32 *residues, const u32 *starts, int num_points,
+                              u64 chunk_blocks, u64 *out) {
     const int R = 5;
     u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
     u64 num_blocks = 1ull << (log_n - R);
@@ -700,22 +703,30 @@ __global__ void k_sparse_coset_eval(const u64 *coefs, u64 ncols, int log_n, cons
     for (int p = 0; p < num_points; p++) acc[p] = 0;
     for (u64 block = chunk * chunk_blocks; block < (chunk + 1) * chunk_blocks; block++) {
         const u64 *in = coefs + (c << log_n) + (block << R);
-        u64 v[1 << R];
-        for (int i = 0; i < (1 << R); i++) v[i] = mont_mul(in[i], hi[i]);
-        for (int l = 0; l < R; l++) {
-            int L = 2 << l, half = L >> 1;
-            int shift = log_n - (l + 1);
-            for (int s = 0; s < (1 << R); s += L) {
-                for (int i = 0; i < half; i++) {
-                    u64 u = v[s + i];
-                    u64 w = mont_mul(v[s + i + half], tw[(u64)i << shift]);
-                    v[s + i] = fadd(u, w);
-                    v[s + i + half] = fsub(u, w);
+        u64 coefficients[1 << R];
+        for (int i = 0; i < (1 << R); i++) coefficients[i] = in[i];
+        for (int coset = 0; coset < num_cosets; coset++) {
+            int first = starts[coset], end = starts[coset + 1];
+            if (first == end) continue;
+            u64 v[1 << R];
+            for (int i = 0; i < (1 << R); i++)
+                v[i] = mont_mul(coefficients[i], hi[(coset << R) + i]);
+            for (int l = 0; l < R; l++) {
+                int L = 2 << l, half = L >> 1;
+                int shift = log_n - (l + 1);
+                for (int s = 0; s < (1 << R); s += L) {
+                    for (int i = 0; i < half; i++) {
+                        u64 u = v[s + i];
+                        u64 w = mont_mul(v[s + i + half], tw[(u64)i << shift]);
+                        v[s + i] = fadd(u, w);
+                        v[s + i + half] = fsub(u, w);
+                    }
                 }
             }
+            for (int p = first; p < end; p++)
+                acc[p] = fadd(acc[p],
+                              mont_mul(v[residues[p]], weights[(u64)p * num_blocks + block]));
         }
-        for (int p = 0; p < num_points; p++)
-            acc[p] = fadd(acc[p], mont_mul(v[residues[p]], weights[(u64)p * num_blocks + block]));
     }
     for (int p = 0; p < num_points; p++) out[t * num_points + p] = acc[p];
 }
@@ -1283,15 +1294,15 @@ void gpu_weighted_sum_columns(const u64 *coefs, u64 ncols, u64 n, const u64 *wts
 }
 // out[c * num_points + p] is the value of column `c` in point `p`; `scratch`
 // holds ncols · (n / 32 / chunk_blocks) · num_points words. See
-// `k_sparse_coset_eval`.
-void gpu_sparse_coset_eval(const u64 *coefs, u64 ncols, int log_n, const u64 *hi, const u64 *tw,
-                           const u64 *weights, const u32 *residues, int num_points,
-                           u64 chunk_blocks, u64 *scratch, u64 *out) {
+// `k_sparse_eval`.
+void gpu_sparse_eval(const u64 *coefs, u64 ncols, int log_n, int num_cosets, const u64 *hi,
+                     const u64 *tw, const u64 *weights, const u32 *residues, const u32 *starts,
+                     int num_points, u64 chunk_blocks, u64 *scratch, u64 *out) {
     if (num_points > SPARSE_MAX_POINTS || log_n < 5) abort();
     u64 num_chunks = (1ull << (log_n - 5)) / chunk_blocks;
-    k_sparse_coset_eval<<<grid(ncols * num_chunks), 256>>>(coefs, ncols, log_n, hi, tw, weights,
-                                                           residues, num_points, chunk_blocks,
-                                                           scratch);
+    k_sparse_eval<<<grid(ncols * num_chunks), 256>>>(coefs, ncols, log_n, num_cosets, hi, tw,
+                                                     weights, residues, starts, num_points,
+                                                     chunk_blocks, scratch);
     CHK(cudaGetLastError());
     k_sum_chunks<<<grid(ncols * num_points), 256>>>(scratch, ncols, num_chunks, num_points, out);
     CHK(cudaDeviceSynchronize());
