@@ -1034,7 +1034,6 @@ where
     ) -> Vec<BFieldElement> {
         const LOG_BLOCK_LEN: usize = 5;
         const MAX_POINTS: usize = 128;
-        const MAX_CHUNK_BLOCKS: usize = 128;
 
         let n = context.n();
         let width = Self::WIDTH;
@@ -1042,8 +1041,10 @@ where
         assert!(context.log_n >= LOG_BLOCK_LEN);
         let log_num_blocks = context.log_n - LOG_BLOCK_LEN;
         let num_blocks = 1 << log_num_blocks;
-        let chunk_blocks = MAX_CHUNK_BLOCKS.min(num_blocks);
-        let num_chunks = num_blocks / chunk_blocks;
+        // SAFETY: no preconditions.
+        let num_groups = unsafe { ffi::gpu_sparse_eval_groups(context.log_n as i32) } as usize;
+        // every thread of the kernel's blocks of 128 threads has a sum
+        let num_partial_sums = 128 * num_groups;
 
         // Point `i` of the domain is point `i / num_cosets` of coset
         // `i % num_cosets`.
@@ -1107,7 +1108,7 @@ where
             // column-major: the value of column `c` in point `p` is at
             // `c * num_points + p`
             let evaluate = |coefficients: &Buf, num_columns: usize| {
-                let scratch = Buf::new(num_columns * num_chunks * num_points);
+                let scratch = Buf::new(num_columns * num_partial_sums * num_points);
                 let values = Buf::new(num_columns * num_points);
                 // SAFETY: the buffers have the lengths the kernel assumes.
                 unsafe {
@@ -1122,7 +1123,6 @@ where
                         residues.as_ptr().cast(),
                         starts.as_ptr().cast(),
                         num_points as i32,
-                        chunk_blocks as u64,
                         scratch.as_ptr(),
                         values.as_ptr(),
                     );

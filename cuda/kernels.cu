@@ -272,6 +272,66 @@ __global__ void k_inner_products(const u64 *coefs, u64 ncols, u64 n, u64 block_l
     }
 }
 
+// Like `k_inner_products`, for at most two vectors, and with all reads from
+// global memory coalesced: a block of 256 threads copies the block's 256
+// rows of 16 columns at a time to shared memory, where every thread then
+// works on 16 rows of one column. Threads that follow their own column
+// through global memory, as in `k_inner_products`, are several times slower
+// at reading it.
+//
+// Shared memory: the vectors, the tile of the columns, the threads' sums.
+#define INNER_TILE_COLUMNS 16
+#define INNER_TILE_ROWS 256
+__global__ void k_inner_products_tiled(const u64 *coefs, u64 ncols, u64 n, const u64 *vecs,
+                                       int npoints, u64 *out) {
+    extern __shared__ u64 sm[];
+    const int ROWS = INNER_TILE_ROWS, COLUMNS = INNER_TILE_COLUMNS;
+    const int ROWS_PER_THREAD = ROWS / (256 / COLUMNS);
+    u64 b = blockIdx.x;
+    u64 first_row = b * ROWS;
+    int words_per_point = 3 * ROWS;
+    u64 *vectors = sm;
+    u64 *tile = vectors + 2 * words_per_point;
+    u64 *sums = tile + COLUMNS * ROWS;
+    for (int i = threadIdx.x; i < npoints * words_per_point; i += blockDim.x) {
+        int k = i / words_per_point, word = i % words_per_point;
+        vectors[i] = vecs[(u64)k * 3 * n + 3 * first_row + word];
+    }
+    int column_in_tile = threadIdx.x / (256 / COLUMNS);
+    int first_row_in_tile = (threadIdx.x % (256 / COLUMNS)) * ROWS_PER_THREAD;
+    for (u64 first_column = 0; first_column < ncols; first_column += COLUMNS) {
+        for (int e = threadIdx.x; e < COLUMNS * ROWS; e += blockDim.x) {
+            u64 c = first_column + e / ROWS;
+            tile[e] = c < ncols ? coefs[c * n + first_row + e % ROWS] : 0;
+        }
+        __syncthreads();
+        Sum192 acc[2][3];
+        for (int k = 0; k < 2; k++)
+            for (int j = 0; j < 3; j++) acc[k][j] = Sum192{0, 0, 0};
+        for (int i = first_row_in_tile; i < first_row_in_tile + ROWS_PER_THREAD; i++) {
+            u64 coefficient = tile[column_in_tile * ROWS + i];
+            for (int k = 0; k < npoints; k++)
+                for (int j = 0; j < 3; j++)
+                    add_product(acc[k][j], coefficient, vectors[k * words_per_point + 3 * i + j]);
+        }
+        for (int k = 0; k < npoints; k++)
+            for (int j = 0; j < 3; j++) sums[6 * threadIdx.x + 3 * k + j] = reduce(acc[k][j]);
+        __syncthreads();
+        // one thread per column, point, and coefficient adds up the sums
+        if (threadIdx.x < COLUMNS * 3 * npoints) {
+            int column = threadIdx.x / (3 * npoints), word = threadIdx.x % (3 * npoints);
+            u64 c = first_column + column;
+            if (c < ncols) {
+                u64 sum = 0;
+                for (int t = 0; t < 256 / COLUMNS; t++)
+                    sum = fadd(sum, sums[6 * (column * (256 / COLUMNS) + t) + word]);
+                out[3 * (b * ncols + c) * npoints + word] = sum;
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // out[i] = Σ_b partials[b * count + i], for extension field elements.
 __global__ void k_sum_partials(const u64 *partials, u64 num_blocks, u64 count, u64 *out) {
     u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
@@ -307,6 +367,48 @@ __global__ void k_reduce_short(const u64 *coefs, u64 ncols, int log_n, int log_l
             acc[k] = fadd(acc[k], mont_mul(coefficient, cp[k * num_terms + i]));
     }
     for (int k = 0; k < num_tables; k++) out[k * ncols * len + t] = acc[k];
+}
+
+// Like `k_reduce_short`, for runs of at least 256 coefficients, and with all
+// reads from global memory coalesced: the threads of a block work on one run
+// together, each on every 256th coefficient, and then add up their sums. A
+// block handles `runs_per_block` neighboring runs.
+__global__ void k_reduce_short_coalesced(const u64 *coefs, u64 ncols, int log_n, int log_len,
+                                         const u64 *cp, int num_tables, u64 runs_per_block,
+                                         u64 *out) {
+    __shared__ u64 sums[4 * 256];
+    __shared__ u64 warp_sums[4 * 8];
+    u64 len = 1ull << log_len;
+    u64 num_terms = 1ull << (log_n - log_len);
+    for (u64 i = 0; i < runs_per_block; i++) {
+        // run number `position` of column `c`
+        u64 run_index = blockIdx.x * runs_per_block + i;
+        u64 c = run_index >> log_len, position = run_index & (len - 1);
+        const u64 *run = coefs + (c << log_n) + (position << (log_n - log_len));
+        u64 acc[4] = {0, 0, 0, 0};
+        for (u64 term = threadIdx.x; term < num_terms; term += 256) {
+            u64 coefficient = run[term];
+            for (int k = 0; k < num_tables; k++)
+                acc[k] = fadd(acc[k], mont_mul(coefficient, cp[k * num_terms + term]));
+        }
+        for (int k = 0; k < 4; k++) sums[4 * threadIdx.x + k] = acc[k];
+        __syncthreads();
+        if (threadIdx.x % 32 == 0) {
+            for (int k = 0; k < num_tables; k++) {
+                u64 sum = 0;
+                for (int t = 0; t < 32; t++) sum = fadd(sum, sums[4 * (threadIdx.x + t) + k]);
+                warp_sums[4 * (threadIdx.x / 32) + k] = sum;
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x < num_tables) {
+            u64 sum = 0;
+            for (int w = 0; w < 8; w++) sum = fadd(sum, warp_sums[4 * w + threadIdx.x]);
+            u64 j = log_len ? __brevll(position) >> (64 - log_len) : 0;
+            out[threadIdx.x * ncols * len + (c << log_len) + j] = sum;
+        }
+        __syncthreads();
+    }
 }
 
 // out[k] = digests[idx[k]], for digests of 5 elements each.
@@ -686,49 +788,64 @@ __global__ void k_weighted_sum_columns(const u64 *coefs, u64 ncols, u64 n, const
 // `s`; `tw` holds the powers of ω; the points are sorted by coset, and those
 // of coset `s` are `starts[s]` to `starts[s + 1] - 1`; `weights[p][t]` is
 // point `p` to the power of the bit-reversed `t`; `residues[p]` is `k mod 32`
-// of point `p`. A thread handles `chunk_blocks` blocks of a column:
-// out[(c * num_chunks + chunk) * num_points + p] is the chunk's contribution.
+// of point `p`.
+//
+// A block of 128 threads works on `tiles_per_group` tiles of 128 blocks of
+// one column: it copies a tile to shared memory, which makes for coalesced
+// reads, and every thread then handles one block, which makes the reads of
+// the weights coalesced, too. Thread `i` of group `g` of column `c` writes
+// the sum of its blocks' contributions to
+// out[((c * num_groups + g) * 128 + i) * num_points + p].
 #define SPARSE_MAX_POINTS 128
+#define SPARSE_TILE_BLOCKS 128
 __global__ void k_sparse_eval(const u64 *coefs, u64 ncols, int log_n, int num_cosets,
                               const u64 *hi, const u64 *tw, const u64 *weights,
                               const u32 *residues, const u32 *starts, int num_points,
-                              u64 chunk_blocks, u64 *out) {
+                              u64 tiles_per_group, u64 num_groups, u64 *out) {
     const int R = 5;
-    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    __shared__ u64 tile[SPARSE_TILE_BLOCKS << R];
     u64 num_blocks = 1ull << (log_n - R);
-    u64 num_chunks = num_blocks / chunk_blocks;
-    if (t >= ncols * num_chunks) return;
-    u64 c = t / num_chunks, chunk = t % num_chunks;
+    u64 c = blockIdx.x / num_groups, group = blockIdx.x % num_groups;
     u64 acc[SPARSE_MAX_POINTS];
     for (int p = 0; p < num_points; p++) acc[p] = 0;
-    for (u64 block = chunk * chunk_blocks; block < (chunk + 1) * chunk_blocks; block++) {
-        const u64 *in = coefs + (c << log_n) + (block << R);
-        u64 coefficients[1 << R];
-        for (int i = 0; i < (1 << R); i++) coefficients[i] = in[i];
-        for (int coset = 0; coset < num_cosets; coset++) {
-            int first = starts[coset], end = starts[coset + 1];
-            if (first == end) continue;
-            u64 v[1 << R];
-            for (int i = 0; i < (1 << R); i++)
-                v[i] = mont_mul(coefficients[i], hi[(coset << R) + i]);
-            for (int l = 0; l < R; l++) {
-                int L = 2 << l, half = L >> 1;
-                int shift = log_n - (l + 1);
-                for (int s = 0; s < (1 << R); s += L) {
-                    for (int i = 0; i < half; i++) {
-                        u64 u = v[s + i];
-                        u64 w = mont_mul(v[s + i + half], tw[(u64)i << shift]);
-                        v[s + i] = fadd(u, w);
-                        v[s + i + half] = fsub(u, w);
+    for (u64 tile_index = 0; tile_index < tiles_per_group; tile_index++) {
+        u64 first_block = (group * tiles_per_group + tile_index) * SPARSE_TILE_BLOCKS;
+        const u64 *in = coefs + (c << log_n) + (first_block << R);
+        u64 num_elements = num_blocks > first_block ? (num_blocks - first_block) << R : 0;
+        for (u64 e = threadIdx.x; e < (SPARSE_TILE_BLOCKS << R); e += blockDim.x)
+            tile[e] = e < num_elements ? in[e] : 0;
+        __syncthreads();
+        u64 block = first_block + threadIdx.x;
+        if (block < num_blocks) {
+            u64 coefficients[1 << R];
+            for (int i = 0; i < (1 << R); i++) coefficients[i] = tile[(threadIdx.x << R) + i];
+            for (int coset = 0; coset < num_cosets; coset++) {
+                int first = starts[coset], end = starts[coset + 1];
+                if (first == end) continue;
+                u64 v[1 << R];
+                for (int i = 0; i < (1 << R); i++)
+                    v[i] = mont_mul(coefficients[i], hi[(coset << R) + i]);
+                for (int l = 0; l < R; l++) {
+                    int L = 2 << l, half = L >> 1;
+                    int shift = log_n - (l + 1);
+                    for (int s = 0; s < (1 << R); s += L) {
+                        for (int i = 0; i < half; i++) {
+                            u64 u = v[s + i];
+                            u64 w = mont_mul(v[s + i + half], tw[(u64)i << shift]);
+                            v[s + i] = fadd(u, w);
+                            v[s + i + half] = fsub(u, w);
+                        }
                     }
                 }
+                for (int p = first; p < end; p++)
+                    acc[p] = fadd(acc[p], mont_mul(v[residues[p]],
+                                                   weights[(u64)p * num_blocks + block]));
             }
-            for (int p = first; p < end; p++)
-                acc[p] = fadd(acc[p],
-                              mont_mul(v[residues[p]], weights[(u64)p * num_blocks + block]));
         }
+        __syncthreads();
     }
-    for (int p = 0; p < num_points; p++) out[t * num_points + p] = acc[p];
+    u64 slot = (blockIdx.x * SPARSE_TILE_BLOCKS + threadIdx.x) * num_points;
+    for (int p = 0; p < num_points; p++) out[slot + p] = acc[p];
 }
 
 // out[c * num_points + p] = Σ_chunk partials[(c * num_chunks + chunk) * num_points + p]
@@ -1001,6 +1118,15 @@ static void ntt_dif_smem(u64 *data, u64 ncols, int log_n, int lm, int log_g, con
 // contiguous elements, the others on groups of elements that are far apart.
 static int smem_passes(int log_n, int *layers) {
     const int MAX_FIRST = 11, LATER = 10;
+    // Three passes of similar length beat a short pass followed by two long
+    // ones, whose elements are far apart: shorter passes can work on longer
+    // runs of neighboring elements.
+    if (log_n > MAX_FIRST + LATER && log_n <= 24) {
+        layers[0] = log_n - 16;
+        layers[1] = 8;
+        layers[2] = 8;
+        return 3;
+    }
     int num_later = 0, first = log_n;
     while (first > MAX_FIRST) {
         first -= LATER;
@@ -1118,7 +1244,8 @@ void gpu_ntt_dit(const u64 *src, u64 *data, u64 ncols, int log_n, const u64 *tw,
             case 8: ntt_dit_smem<4, 4>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
             case 9: ntt_dit_smem<5, 4>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
             case 10: ntt_dit_smem<5, 5>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
-            default: ntt_dit_smem<6, 5>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
+            case 11: ntt_dit_smem<6, 5>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
+            default: ntt_dit_smem<6, 6>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
             }
             src = data;
             lo = nullptr;
@@ -1171,7 +1298,8 @@ void gpu_ntt_dif(u64 *data, u64 ncols, int log_n, const u64 *tw, u64 scale) {
         case 8: ntt_dif_smem<4, 4>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
         case 9: ntt_dif_smem<5, 4>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
         case 10: ntt_dif_smem<5, 5>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
-        default: ntt_dif_smem<6, 5>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
+        case 11: ntt_dif_smem<6, 5>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
+        default: ntt_dif_smem<6, 6>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
         }
         lm -= K;
     }
@@ -1200,9 +1328,22 @@ void gpu_inner_products(const u64 *coefs, u64 ncols, u64 n, u64 block_len, const
                         int npoints, u64 *scratch, u64 *out) {
     if (npoints > 4) abort();
     u64 num_blocks = n / block_len;
-    size_t shared_bytes = (size_t)npoints * 3 * block_len * 8;
-    k_inner_products<<<(unsigned)num_blocks, 256, shared_bytes>>>(coefs, ncols, n, block_len, vecs,
-                                                                  npoints, scratch);
+    if (npoints <= 2 && block_len == INNER_TILE_ROWS) {
+        static bool attribute_is_set = false;
+        size_t shared_bytes = (2 * 3 * INNER_TILE_ROWS + INNER_TILE_COLUMNS * INNER_TILE_ROWS +
+                               6 * 256) * 8;
+        if (!attribute_is_set) {
+            CHK(cudaFuncSetAttribute(k_inner_products_tiled,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
+            attribute_is_set = true;
+        }
+        k_inner_products_tiled<<<(unsigned)num_blocks, 256, shared_bytes>>>(coefs, ncols, n, vecs,
+                                                                            npoints, scratch);
+    } else {
+        size_t shared_bytes = (size_t)npoints * 3 * block_len * 8;
+        k_inner_products<<<(unsigned)num_blocks, 256, shared_bytes>>>(coefs, ncols, n, block_len,
+                                                                      vecs, npoints, scratch);
+    }
     CHK(cudaGetLastError());
     k_sum_partials<<<grid(ncols * npoints), 256>>>(scratch, num_blocks, ncols * npoints, out);
     CHK(cudaDeviceSynchronize());
@@ -1210,7 +1351,15 @@ void gpu_inner_products(const u64 *coefs, u64 ncols, u64 n, u64 block_len, const
 void gpu_reduce_short(const u64 *coefs, u64 ncols, int log_n, int log_len, const u64 *cp,
                       int num_tables, u64 *out) {
     if (num_tables > 4) abort();
-    k_reduce_short<<<grid(ncols << log_len), 256>>>(coefs, ncols, log_n, log_len, cp, num_tables, out);
+    if (log_n - log_len >= 8) {
+        u64 runs_per_block = log_len >= 4 ? 16 : 1ull << log_len;
+        u64 num_blocks = (ncols << log_len) / runs_per_block;
+        k_reduce_short_coalesced<<<(unsigned)num_blocks, 256>>>(coefs, ncols, log_n, log_len, cp,
+                                                                num_tables, runs_per_block, out);
+    } else {
+        k_reduce_short<<<grid(ncols << log_len), 256>>>(coefs, ncols, log_n, log_len, cp,
+                                                        num_tables, out);
+    }
     CHK(cudaDeviceSynchronize());
 }
 void gpu_gather_digests(const u64 *digests, const u64 *idx, u64 count, u64 *out) {
@@ -1293,18 +1442,29 @@ void gpu_weighted_sum_columns(const u64 *coefs, u64 ncols, u64 n, const u64 *wts
     CHK(cudaDeviceSynchronize());
 }
 // out[c * num_points + p] is the value of column `c` in point `p`; `scratch`
-// holds ncols · (n / 32 / chunk_blocks) · num_points words. See
-// `k_sparse_eval`.
+// holds ncols · num_groups · 128 · num_points words, where `num_groups` is
+// what `gpu_sparse_eval_groups` says. See `k_sparse_eval`.
+static u64 sparse_tiles_per_group(int log_n) {
+    u64 num_tiles = (1ull << (log_n - 5)) / SPARSE_TILE_BLOCKS;
+    return num_tiles > 64 ? 64 : num_tiles > 0 ? num_tiles : 1;
+}
+u64 gpu_sparse_eval_groups(int log_n) {
+    u64 num_tiles = (1ull << (log_n - 5)) / SPARSE_TILE_BLOCKS;
+    u64 num_groups = num_tiles / sparse_tiles_per_group(log_n);
+    return num_groups > 0 ? num_groups : 1;
+}
 void gpu_sparse_eval(const u64 *coefs, u64 ncols, int log_n, int num_cosets, const u64 *hi,
                      const u64 *tw, const u64 *weights, const u32 *residues, const u32 *starts,
-                     int num_points, u64 chunk_blocks, u64 *scratch, u64 *out) {
+                     int num_points, u64 *scratch, u64 *out) {
     if (num_points > SPARSE_MAX_POINTS || log_n < 5) abort();
-    u64 num_chunks = (1ull << (log_n - 5)) / chunk_blocks;
-    k_sparse_eval<<<grid(ncols * num_chunks), 256>>>(coefs, ncols, log_n, num_cosets, hi, tw,
-                                                     weights, residues, starts, num_points,
-                                                     chunk_blocks, scratch);
+    u64 num_groups = gpu_sparse_eval_groups(log_n);
+    k_sparse_eval<<<(unsigned)(ncols * num_groups), SPARSE_TILE_BLOCKS>>>(
+        coefs, ncols, log_n, num_cosets, hi, tw, weights, residues, starts, num_points,
+        sparse_tiles_per_group(log_n), num_groups, scratch);
     CHK(cudaGetLastError());
-    k_sum_chunks<<<grid(ncols * num_points), 256>>>(scratch, ncols, num_chunks, num_points, out);
+    k_sum_chunks<<<grid(ncols * num_points), 256>>>(scratch, ncols,
+                                                    num_groups * SPARSE_TILE_BLOCKS, num_points,
+                                                    out);
     CHK(cudaDeviceSynchronize());
 }
 void gpu_powers_bitrev(u64 *out, int log_len, int shift, u64 base) {

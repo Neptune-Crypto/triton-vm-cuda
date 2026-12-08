@@ -170,10 +170,10 @@ unsafe extern "C" {
         residues: *const u32,
         starts: *const u32,
         num_points: i32,
-        chunk_blocks: u64,
         scratch: *mut u64,
         out: *mut u64,
     );
+    pub fn gpu_sparse_eval_groups(log_n: i32) -> u64;
     pub fn gpu_powers_bitrev(out: *mut u64, log_len: i32, shift: i32, base: u64);
     #[allow(clippy::too_many_arguments)]
     pub fn gpu_ext_sums(
