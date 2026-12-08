@@ -1,0 +1,1379 @@
+#include "field.cuh"
+
+__constant__ unsigned char LUT[256];
+__constant__ u64 RC[80];
+__constant__ u32 MDS[16];
+
+__device__ __forceinline__ void tip5_perm(u64 *s) {
+    for (int round = 0; round < 5; round++) {
+        for (int i = 0; i < 4; i++) {
+            u64 x = s[i], y = 0;
+            for (int b = 0; b < 8; b++) y |= (u64)LUT[(x >> (8 * b)) & 0xFF] << (8 * b);
+            s[i] = y;
+        }
+        for (int i = 4; i < 16; i++) {
+            u64 x = s[i];
+            u64 x2 = mont_mul(x, x), x3 = mont_mul(x2, x), x4 = mont_mul(x2, x2);
+            s[i] = mont_mul(x3, x4);
+        }
+        u64 lo[16], hi[16];
+        for (int r = 0; r < 16; r++) { lo[r] = 0; hi[r] = 0; }
+        for (int c = 0; c < 16; c++) {
+            u64 xl = s[c] & 0xFFFFFFFFull, xh = s[c] >> 32;
+            for (int r = 0; r < 16; r++) {
+                u64 m = MDS[(r - c) & 15];
+                lo[r] += m * xl;
+                hi[r] += m * xh;
+            }
+        }
+        for (int r = 0; r < 16; r++) {
+            u64 hh = hi[r] >> 32, hl = hi[r] & 0xFFFFFFFFull;
+            u64 t = (hl << 32) + lo[r];
+            u64 c = t < lo[r];
+            u64 sx = (hh + c) * 0xFFFFFFFFull;
+            u64 x = t + sx;
+            if (x < sx) x += 0xFFFFFFFFull;
+            if (x >= P) x -= P;
+            s[r] = fadd(x, RC[round * 16 + r]);
+        }
+    }
+}
+
+// Tip5 for the kernels below. With TVM_TIP5_INCLUDE, an external, optimized
+// implementation is used (it is not part of this repository); otherwise the
+// simple one above.
+#ifdef TVM_TIP5_INCLUDE
+#include TVM_TIP5_INCLUDE
+#define TIP5_KERNEL_INIT() init_lookup_table()
+#define TIP5_PERMUTE(s) tip5_permutation(s)
+#define TIP5_OUT(x) canonical(x)
+#else
+#define TIP5_KERNEL_INIT()
+#define TIP5_PERMUTE(s) tip5_perm(s)
+#define TIP5_OUT(x) (x)
+#endif
+
+// Digest of row `r` goes to slot `r * out_stride + out_offset`.
+__global__ void k_hash_rows(const u64 *cols, int ncols, u64 nrows, u64 *out, u64 one,
+                            u64 out_stride, u64 out_offset) {
+    TIP5_KERNEL_INIT();
+    u64 r = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= nrows) return;
+    u64 s[16];
+    for (int i = 0; i < 16; i++) s[i] = 0;
+    int c = 0;
+    while (c + 10 <= ncols) {
+        for (int i = 0; i < 10; i++) s[i] = cols[(u64)(c + i) * nrows + r];
+        TIP5_PERMUTE(s);
+        c += 10;
+    }
+    int rem = ncols - c;
+    for (int i = 0; i < rem; i++) s[i] = cols[(u64)(c + i) * nrows + r];
+    s[rem] = one;
+    for (int i = rem + 1; i < 10; i++) s[i] = 0;
+    TIP5_PERMUTE(s);
+    u64 *o = out + (r * out_stride + out_offset) * 5;
+    for (int i = 0; i < 5; i++) o[i] = TIP5_OUT(s[i]);
+}
+
+// Merkle layer: out[i] = hash_pair(in[2i], in[2i+1]); digests are 5 u64 each.
+__global__ void k_merkle_layer(const u64 *in, u64 *out, u64 n_out, u64 one) {
+    TIP5_KERNEL_INIT();
+    u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_out) return;
+    u64 s[16];
+    for (int k = 0; k < 10; k++) s[k] = in[i * 10 + k];
+    for (int k = 10; k < 16; k++) s[k] = one;
+    TIP5_PERMUTE(s);
+    for (int k = 0; k < 5; k++) out[i * 5 + k] = TIP5_OUT(s[k]);
+}
+
+template <int R>
+__global__ void k_ntt_pass(u64 *data, u64 ncols, int log_n, int lm, const u64 *tw) {
+    const u64 n = 1ull << log_n;
+    const u64 q = 1ull << (lm - R);
+    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u64 per_col = n >> R;
+    if (t >= ncols * per_col) return;
+    u64 col = t / per_col, idx = t % per_col;
+    u64 j = idx & (q - 1);
+    u64 block = idx >> (lm - R);
+    u64 *a = data + col * n + (block << lm) + j;
+    u64 v[1 << R];
+    for (int i = 0; i < (1 << R); i++) v[i] = a[(u64)i * q];
+    for (int l = 0; l < R; l++) {
+        int L = (1 << R) >> l, half = L >> 1;
+        int shift = log_n - (lm - l);
+        for (int s = 0; s < (1 << R); s += L) {
+            for (int i = 0; i < half; i++) {
+                u64 pos = (u64)i * q + j;
+                u64 u = v[s + i], w = v[s + i + half];
+                v[s + i] = fadd(u, w);
+                v[s + i + half] = mont_mul(fsub(u, w), tw[pos << shift]);
+            }
+        }
+    }
+    for (int i = 0; i < (1 << R); i++) a[(u64)i * q] = v[i];
+}
+
+// Decimation-in-time pass: the layers with block sizes 2^(lm-R+1) to 2^lm.
+// Run over all layers in ascending order, this turns coefficients in
+// bit-reversed order into evaluations in natural order.
+//
+// The pass reads from `src` and writes to `data`, which may be the same.
+//
+// The first pass (lm == R) can scale the coefficients on the way in, which
+// moves the evaluations to a coset: coefficient `i` is scaled by
+// `offset^i`. The pass's 2^R coefficients are consecutive in bit-reversed
+// order, so their exponents share the bit-reversed number of their block,
+// and differ in the highest R bits: the power is `lo[block] · hi[i]`.
+template <int R>
+__global__ void k_ntt_dit_pass(const u64 *src, u64 *data, u64 ncols, int log_n, int lm,
+                               const u64 *tw, const u64 *lo, const u64 *hi) {
+    const u64 n = 1ull << log_n;
+    const u64 q = 1ull << (lm - R);
+    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u64 per_col = n >> R;
+    if (t >= ncols * per_col) return;
+    u64 col = t / per_col, idx = t % per_col;
+    u64 j = idx & (q - 1);
+    u64 block = idx >> (lm - R);
+    u64 first = (block << lm) + j;
+    const u64 *in = src + col * n + first;
+    u64 v[1 << R];
+    for (int i = 0; i < (1 << R); i++) v[i] = in[(u64)i * q];
+    if (lo) {
+        u64 block_power = lo[idx];
+        for (int i = 0; i < (1 << R); i++) v[i] = mont_mul(v[i], mont_mul(block_power, hi[i]));
+    }
+    for (int l = 0; l < R; l++) {
+        int L = 2 << l, half = L >> 1;
+        int shift = log_n - (lm - R + l + 1);
+        for (int s = 0; s < (1 << R); s += L) {
+            for (int i = 0; i < half; i++) {
+                u64 pos = (u64)i * q + j;
+                u64 u = v[s + i];
+                u64 w = mont_mul(v[s + i + half], tw[pos << shift]);
+                v[s + i] = fadd(u, w);
+                v[s + i + half] = fsub(u, w);
+            }
+        }
+    }
+    u64 *out = data + col * n + first;
+    for (int i = 0; i < (1 << R); i++) out[(u64)i * q] = v[i];
+}
+
+// Adds `factor * rand[c][i]` to coefficient `i` of column `col_first + c`, for
+// a run of `ncols` columns with `len` randomizer coefficients each. The
+// coefficients are in bit-reversed order.
+__global__ void k_add_randomizers(u64 *coefs, int log_n, u64 col_first, u64 ncols, u64 len,
+                                  const u64 *rand, u64 factor) {
+    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= ncols * len) return;
+    u64 c = t / len, i = t % len;
+    u64 p = __brevll(i) >> (64 - log_n);
+    u64 *w = coefs + ((col_first + c) << log_n) + p;
+    *w = fadd(*w, mont_mul(rand[t], factor));
+}
+
+__global__ void k_scale(u64 *data, u64 count, u64 factor) {
+    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= count) return;
+    data[t] = mont_mul(data[t], factor);
+}
+
+// Column-major table of `ncols` columns of extension field elements to a
+// column-major table of 3 * ncols base field columns.
+__global__ void k_deinterleave3(const u64 *in, u64 *out, u64 ncols, u64 n) {
+    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= ncols * n) return;
+    u64 col = t / n, r = t % n;
+    for (int k = 0; k < 3; k++) out[(3 * col + k) * n + r] = in[3 * t + k];
+}
+
+// out[i] = Σ_c wts[c] · coefs[c][i], for coefficients in bit-reversed order
+// and `out` in natural order.
+__global__ void k_weighted_sum(const u64 *coefs, u64 ncols, int log_n, const u64 *wts, u64 *out) {
+    u64 p = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u64 n = 1ull << log_n;
+    if (p >= n) return;
+    X acc = X::zero();
+    for (u64 c = 0; c < ncols; c++) acc = acc + ldw(wts, c) * B{coefs[c * n + p]};
+    u64 i = log_n ? __brevll(p) >> (64 - log_n) : 0;
+    out[3 * i] = acc.c0;
+    out[3 * i + 1] = acc.c1;
+    out[3 * i + 2] = acc.c2;
+}
+
+// Inner products of every column with `npoints` vectors of extension field
+// elements, summed over blocks of `block_len` rows:
+// out[(b * ncols + c) * npoints + k] = Σ_{p in block b} coefs[c][p] · vecs[k][p].
+//
+// The products are summed up without reducing them: a block's sum of up to
+// 2^13 products of two 64-bit numbers fits into 192 bits with room to spare.
+struct Sum192 {
+    u64 s0, s1, s2;
+};
+__device__ __forceinline__ void add_product(Sum192 &sum, u64 a, u64 b) {
+    asm("{\n\t"
+        ".reg .u64 lo, hi;\n\t"
+        "mul.lo.u64 lo, %3, %4;\n\t"
+        "mul.hi.u64 hi, %3, %4;\n\t"
+        "add.cc.u64 %0, %0, lo;\n\t"
+        "addc.cc.u64 %1, %1, hi;\n\t"
+        "addc.u64 %2, %2, 0;\n\t"
+        "}"
+        : "+l"(sum.s0), "+l"(sum.s1), "+l"(sum.s2)
+        : "l"(a), "l"(b));
+}
+__device__ __forceinline__ u64 canonical_u64(u64 x) { return x >= P ? x - P : x; }
+// The sum of products of elements in Montgomery form, in Montgomery form.
+__device__ __forceinline__ u64 reduce(Sum192 sum) {
+    // 2^128 mod P; multiplying by it the Montgomery way multiplies by 2^64.
+    const u64 R2 = 0xFFFFFFFE00000001ull;
+    // 2^192 = 1 (mod P): multiplying by 1 the Montgomery way, which divides
+    // by 2^64, multiplies by 2^128.
+    u64 r = fadd(canonical_u64(sum.s0), mont_mul(canonical_u64(sum.s1), R2));
+    r = fadd(r, mont_mul(canonical_u64(sum.s2), 1));
+    // A product of two elements in Montgomery form has one factor 2^64 too
+    // many.
+    return mont_mul(r, 1);
+}
+
+// A block of threads handles a block of `block_len` rows of all columns: it
+// keeps the rows' part of the vectors in shared memory, which every thread
+// then reads for one column after the other. That way, vectors and columns
+// are read from global memory only once.
+__global__ void k_inner_products(const u64 *coefs, u64 ncols, u64 n, u64 block_len,
+                                 const u64 *vecs, int npoints, u64 *out) {
+    extern __shared__ u64 sm[];
+    u64 b = blockIdx.x;
+    u64 first_row = b * block_len;
+    int words_per_point = 3 * (int)block_len;
+    for (int i = threadIdx.x; i < npoints * words_per_point; i += blockDim.x) {
+        int k = i / words_per_point, word = i % words_per_point;
+        sm[i] = vecs[(u64)k * 3 * n + 3 * first_row + word];
+    }
+    __syncthreads();
+    for (u64 c = threadIdx.x; c < ncols; c += blockDim.x) {
+        Sum192 acc[4][3];
+        for (int k = 0; k < npoints; k++)
+            for (int j = 0; j < 3; j++) acc[k][j] = Sum192{0, 0, 0};
+        const u64 *column = coefs + c * n + first_row;
+        for (u64 i = 0; i < block_len; i++) {
+            u64 coefficient = column[i];
+            for (int k = 0; k < npoints; k++)
+                for (int j = 0; j < 3; j++)
+                    add_product(acc[k][j], coefficient, sm[k * words_per_point + 3 * i + j]);
+        }
+        for (int k = 0; k < npoints; k++)
+            for (int j = 0; j < 3; j++)
+                out[3 * ((b * ncols + c) * npoints + k) + j] = reduce(acc[k][j]);
+    }
+}
+
+// out[i] = Σ_b partials[b * count + i], for extension field elements.
+__global__ void k_sum_partials(const u64 *partials, u64 num_blocks, u64 count, u64 *out) {
+    u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    X acc = X::zero();
+    for (u64 b = 0; b < num_blocks; b++) acc = acc + ldw(partials, b * count + i);
+    out[3 * i] = acc.c0;
+    out[3 * i + 1] = acc.c1;
+    out[3 * i + 2] = acc.c2;
+}
+
+// Every column's polynomial modulo `x^len - c`, for coefficients in
+// bit-reversed order: coefficient `j` of the remainder is the sum of the
+// coefficients `j + k·len` times `c^k`. Those lie next to each other, in the
+// order of the bit-reversed `k`: `cp[t]` is `c` to the power of the
+// bit-reversed `t`.
+//
+// Several values of `c` are handled in one pass over the coefficients: `cp`
+// and `out` hold one table per `c`, one after the other.
+__global__ void k_reduce_short(const u64 *coefs, u64 ncols, int log_n, int log_len, const u64 *cp,
+                               int num_tables, u64 *out) {
+    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u64 len = 1ull << log_len;
+    if (t >= ncols * len) return;
+    u64 c = t >> log_len, j = t & (len - 1);
+    u64 first = log_len ? (__brevll(j) >> (64 - log_len)) << (log_n - log_len) : 0;
+    const u64 *run = coefs + (c << log_n) + first;
+    u64 num_terms = 1ull << (log_n - log_len);
+    u64 acc[4] = {0, 0, 0, 0};
+    for (u64 i = 0; i < num_terms; i++) {
+        u64 coefficient = run[i];
+        for (int k = 0; k < num_tables; k++)
+            acc[k] = fadd(acc[k], mont_mul(coefficient, cp[k * num_terms + i]));
+    }
+    for (int k = 0; k < num_tables; k++) out[k * ncols * len + t] = acc[k];
+}
+
+// out[k] = digests[idx[k]], for digests of 5 elements each.
+__global__ void k_gather_digests(const u64 *digests, const u64 *idx, u64 count, u64 *out) {
+    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= count * 5) return;
+    out[t] = digests[idx[t / 5] * 5 + t % 5];
+}
+
+// Coefficients of a polynomial over the extension field, in natural order,
+// to three base field columns in bit-reversed order.
+__global__ void k_scatter_poly(const u64 *in, u64 len, u64 *out, int log_n) {
+    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= 3 * len) return;
+    u64 i = t / 3, k = t % 3;
+    u64 p = log_n ? __brevll(i) >> (64 - log_n) : 0;
+    out[(k << log_n) + p] = in[t];
+}
+
+static const u64 MONT_ONE = 0xFFFFFFFFull;
+
+__device__ __forceinline__ u64 fpow(u64 base, u64 exponent) {
+    u64 r = MONT_ONE;
+    for (int bit = 63; bit >= 0; bit--) {
+        r = mont_mul(r, r);
+        if ((exponent >> bit) & 1) r = mont_mul(r, base);
+    }
+    return r;
+}
+__device__ __forceinline__ u64 finv(u64 x) { return fpow(x, P - 2); }
+
+// out[i] = scale · base^i
+__global__ void k_powers(u64 *out, u64 len, u64 base, u64 scale) {
+    u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= len) return;
+    out[i] = mont_mul(scale, fpow(base, i));
+}
+
+// out[p] = z^i for an extension field element `z`, where `i` is `p` with its
+// `log_n` bits reversed.
+__global__ void k_xpowers_bitrev(u64 *out, int log_n, u64 z0, u64 z1, u64 z2) {
+    u64 p = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= (1ull << log_n)) return;
+    // Bit `k` of `p` is bit `log_n - 1 - k` of the exponent: scanning `p`
+    // from its lowest bit is square-and-multiply from the exponent's highest.
+    X z = X{z0, z1, z2};
+    X r = X{MONT_ONE, 0, 0};
+    for (int k = 0; k < log_n; k++) {
+        r = r * r;
+        if ((p >> k) & 1) r = r * z;
+    }
+    out[3 * p] = r.c0;
+    out[3 * p + 1] = r.c1;
+    out[3 * p + 2] = r.c2;
+}
+
+// The inverse in F_p[x] / (x^3 - x + 1): the first column of the inverse of
+// the matrix of the multiplication by `a`.
+__device__ __forceinline__ X xinv(X a) {
+    u64 m00 = a.c0, m01 = fsub(0, a.c2), m02 = fsub(0, a.c1);
+    u64 m10 = a.c1, m11 = fadd(a.c0, a.c2), m12 = fsub(a.c1, a.c2);
+    u64 m20 = a.c2, m21 = a.c1, m22 = m11;
+    u64 c00 = fsub(mont_mul(m11, m22), mont_mul(m12, m21));
+    u64 c01 = fsub(mont_mul(m12, m20), mont_mul(m10, m22));
+    u64 c02 = fsub(mont_mul(m10, m21), mont_mul(m11, m20));
+    u64 det = fadd(fadd(mont_mul(m00, c00), mont_mul(m01, c01)), mont_mul(m02, c02));
+    u64 det_inv = finv(det);
+    return X{mont_mul(c00, det_inv), mont_mul(c01, det_inv), mont_mul(c02, det_inv)};
+}
+
+__device__ __forceinline__ X ldcw(const u64 *cols, u64 n, u64 i) {
+    return X{cols[i], cols[n + i], cols[2 * n + i]};
+}
+
+// The combination codeword of DEEP-updated codewords: the sum over the
+// components of (codeword[i] - value) · weight / (x_i - point). A component
+// is 10 words: index of its codeword, point, value, weight.
+__global__ void k_deep(const u64 *cws, int log_n, u64 offset, u64 generator, const u64 *comps,
+                       int num_comps, u64 *out) {
+    u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u64 n = 1ull << log_n;
+    if (i >= n) return;
+    B x = B{mont_mul(offset, fpow(generator, i))};
+    X acc = X::zero();
+    for (int k = 0; k < num_comps; k++) {
+        const u64 *comp = comps + 10 * k;
+        X point = X{comp[1], comp[2], comp[3]};
+        X value = X{comp[4], comp[5], comp[6]};
+        X weight = X{comp[7], comp[8], comp[9]};
+        X codeword = ldcw(cws + 3 * comp[0] * n, n, i);
+        acc = acc + (codeword - value) * weight * xinv(x - point);
+    }
+    out[i] = acc.c0;
+    out[n + i] = acc.c1;
+    out[2 * n + i] = acc.c2;
+}
+
+// The leafs of FRI's Merkle trees are the codeword's elements, not hashed.
+__global__ void k_xfe_leafs(const u64 *cw, u64 n, u64 *leafs) {
+    u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    u64 *leaf = leafs + 5 * i;
+    leaf[0] = cw[i];
+    leaf[1] = cw[n + i];
+    leaf[2] = cw[2 * n + i];
+    leaf[3] = 0;
+    leaf[4] = 0;
+}
+
+// FRI's split-and-fold of a codeword of length `n` over the domain with the
+// given inverse offset and inverse generator.
+__global__ void k_fri_fold(const u64 *cw, u64 n, u64 offset_inv, u64 generator_inv, const u64 *ch,
+                           u64 two_inv, u64 *out) {
+    u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u64 half = n / 2;
+    if (i >= half) return;
+    B point_inv = B{mont_mul(offset_inv, fpow(generator_inv, i))};
+    X scaled = X{ch[0], ch[1], ch[2]} * point_inv;
+    X one = X{MONT_ONE, 0, 0};
+    X left = (one + scaled) * ldcw(cw, n, i);
+    X right = (one - scaled) * ldcw(cw, n, half + i);
+    X folded = (left + right) * B{two_inv};
+    out[i] = folded.c0;
+    out[half + i] = folded.c1;
+    out[2 * half + i] = folded.c2;
+}
+
+// ---- tape machine ----------------------------------------------------------
+//
+// Evaluates a tape (see build_tape.rs) for every row: a linear program whose
+// values live in a small per-thread memory. An operation is one word: opcode,
+// destination, and two arguments, 16 bits each, lowest bits first.
+//
+// A loop over a tape is several times faster than the same computation as
+// straight-line code, which is far too long for the instruction cache.
+#define TAPE_MAX_WORDS 640
+
+__device__ __forceinline__ X ldm(const u64 *m, u32 a) { return X{m[a], m[a + 1], m[a + 2]}; }
+__device__ __forceinline__ void stm(u64 *m, u32 d, X v) {
+    m[d] = v.c0;
+    m[d + 1] = v.c1;
+    m[d + 2] = v.c2;
+}
+
+// The operations that all tapes have. `TAPE_RUN` executes a run of operations
+// with the same opcode and flags: the dispatch happens once per run.
+//
+// The results of the previous two operations are kept in the registers
+// `last` and `before_last`. The flags say which operands are one of them,
+// and whether the result has to go to memory at all: most results are only
+// used by the next operations.
+#define TAPE_RUN(body) \
+    for (u32 i = 0; i < count; i++) { \
+        u64 op = tape[pc++]; \
+        u32 d = (op >> 16) & 0xFFFF, a = (op >> 32) & 0xFFFF, b = op >> 48; \
+        body; \
+    } \
+    break;
+#define TAPE_BA (a_register == 1 ? last.c0 : a_register == 2 ? before_last.c0 : m[a])
+#define TAPE_BB (b_register == 1 ? last.c0 : b_register == 2 ? before_last.c0 : m[b])
+#define TAPE_XA (a_register == 1 ? last : a_register == 2 ? before_last : ldm(m, a))
+#define TAPE_XB (b_register == 1 ? last : b_register == 2 ? before_last : ldm(m, b))
+#define TAPE_SET_B(expression) \
+    { \
+        u64 value = (expression); \
+        before_last = last; \
+        last.c0 = value; \
+        if (to_memory) m[d] = value; \
+    }
+#define TAPE_SET_X(expression) \
+    { \
+        X value = (expression); \
+        before_last = last; \
+        last = value; \
+        if (to_memory) stm(m, d, value); \
+    }
+#define TAPE_COMMON_OPS \
+        case 0: TAPE_RUN(TAPE_SET_B(main[(u64)a * n + r])) \
+        case 1: TAPE_RUN(TAPE_SET_B(main[(u64)a * n + rn])) \
+        case 2: TAPE_RUN(TAPE_SET_X(ldx(aux, a, n, r))) \
+        case 3: TAPE_RUN(TAPE_SET_X(ldx(aux, a, n, rn))) \
+        case 4: TAPE_RUN(TAPE_SET_X(ldw(chal, a))) \
+        case 5: TAPE_RUN(TAPE_SET_B(consts[a])) \
+        case 6: TAPE_RUN(TAPE_SET_X((X{consts[a], consts[a + 1], consts[a + 2]}))) \
+        case 7: TAPE_RUN(TAPE_SET_B(fadd(TAPE_BA, TAPE_BB))) \
+        case 8: TAPE_RUN(TAPE_SET_B(fsub(TAPE_BA, TAPE_BB))) \
+        case 9: TAPE_RUN(TAPE_SET_B(mont_mul(TAPE_BA, TAPE_BB))) \
+        case 10: TAPE_RUN(TAPE_SET_B(fsub(0, TAPE_BA))) \
+        case 11: TAPE_RUN(TAPE_SET_X(TAPE_XA + TAPE_XB)) \
+        case 12: TAPE_RUN(TAPE_SET_X(TAPE_XA - TAPE_XB)) \
+        case 13: TAPE_RUN(TAPE_SET_X(TAPE_XA * TAPE_XB)) \
+        case 14: TAPE_RUN(TAPE_SET_X(-TAPE_XA)) \
+        case 15: TAPE_RUN(TAPE_SET_X(TAPE_XA + B{TAPE_BB})) \
+        case 16: TAPE_RUN(TAPE_SET_X(TAPE_XA - B{TAPE_BB})) \
+        case 17: TAPE_RUN(TAPE_SET_X(B{TAPE_BA} - TAPE_XB)) \
+        case 18: TAPE_RUN(TAPE_SET_X(TAPE_XA * B{TAPE_BB}))
+
+// The combined quotient value of every row of a coset of the trace domain:
+// the inner products of the four constraint sections with their weights,
+// each divided by its zerofier.
+//
+// `tw[i]` is the trace domain's generator to the `i`, for the first half of
+// the domain; `cons_zinv` is the inverse of the consistency zerofier, which
+// is constant on the coset; `omega_inv` is the inverse of the generator.
+// The value of row `r` goes to slot `r * out_stride + out_offset` of three
+// columns of `n * out_stride` base field elements.
+__global__ void k_air_tape(const u64 *main, const u64 *aux, u64 n, u64 unit_distance,
+                           const u64 *chal, const u64 *wt, const u64 *tape, u32 tape_len,
+                           const u64 *consts, u64 coset_offset, const u64 *tw, u64 cons_zinv,
+                           u64 omega_inv, u64 *out, u64 out_stride, u64 out_offset) {
+    u64 r = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= n) return;
+    u64 rn = r + unit_distance;
+    if (rn >= n) rn -= n;
+
+    // the zerofiers' inverses in this row's point
+    u64 half = n / 2;
+    u64 generator_power = r < half ? tw[r] : fsub(0, tw[r - half]);
+    u64 x = mont_mul(coset_offset, generator_power);
+    u64 x_minus_last = fsub(x, omega_inv);
+    u64 zinv[4];
+    zinv[0] = finv(fsub(x, MONT_ONE));
+    zinv[1] = cons_zinv;
+    zinv[2] = mont_mul(x_minus_last, cons_zinv);
+    zinv[3] = finv(x_minus_last);
+
+    u64 m[TAPE_MAX_WORDS];
+    X last = X::zero(), before_last = X::zero();
+    X quotient = X::zero();
+    X acc = X::zero();
+    u32 pc = 0;
+    while (pc < tape_len) {
+        u64 header = tape[pc++];
+        u32 code = header & 0xFF, count = header >> 16;
+        int a_register = (header & 0x100) ? 1 : (header & 0x800) ? 2 : 0;
+        int b_register = (header & 0x200) ? 1 : (header & 0x1000) ? 2 : 0;
+        bool to_memory = header & 0x400;
+        switch (code) {
+        TAPE_COMMON_OPS
+        case 19: TAPE_RUN(acc = acc + ldw(wt, b) * B{TAPE_BA})
+        case 20: TAPE_RUN(acc = acc + ldw(wt, b) * TAPE_XA)
+        case 21: TAPE_RUN(quotient = quotient + acc * B{zinv[a]}; acc = X::zero())
+        default: pc += count; break;
+        }
+    }
+    u64 slot = r * out_stride + out_offset;
+    u64 out_len = n * out_stride;
+    out[slot] = quotient.c0;
+    out[out_len + slot] = quotient.c1;
+    out[2 * out_len + slot] = quotient.c2;
+}
+
+// Fills columns that are derived from other columns of the same row, or of
+// the same and the next row: `main` and `aux` are tables of trace values, and
+// the tape's store operations write to `main` if `aux_out` is null, and to
+// `aux_out` otherwise. Rules that look at the next row do not apply to the
+// last row, where the derived columns are zero.
+__global__ void k_fill_tape(u64 *main, const u64 *aux, u64 *aux_out, u64 n, const u64 *chal,
+                            const u64 *tape, u32 tape_len, const u64 *consts, int is_dual_row) {
+    u64 r = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= n) return;
+    u64 rn = r + 1 < n ? r + 1 : 0;
+    bool is_inapplicable = is_dual_row && r == n - 1;
+
+    u64 m[TAPE_MAX_WORDS];
+    X last = X::zero(), before_last = X::zero();
+    u32 pc = 0;
+    while (pc < tape_len) {
+        u64 header = tape[pc++];
+        u32 code = header & 0xFF, count = header >> 16;
+        int a_register = (header & 0x100) ? 1 : (header & 0x800) ? 2 : 0;
+        int b_register = (header & 0x200) ? 1 : (header & 0x1000) ? 2 : 0;
+        bool to_memory = header & 0x400;
+        switch (code) {
+        TAPE_COMMON_OPS
+        case 22: TAPE_RUN(main[(u64)b * n + r] = is_inapplicable ? 0 : TAPE_BA)
+        case 23:
+            TAPE_RUN(X value = TAPE_XA;
+                     aux_out[3 * (u64)b * n + r] = is_inapplicable ? 0 : value.c0;
+                     aux_out[(3 * (u64)b + 1) * n + r] = is_inapplicable ? 0 : value.c1;
+                     aux_out[(3 * (u64)b + 2) * n + r] = is_inapplicable ? 0 : value.c2)
+        case 24:
+            TAPE_RUN(aux_out[3 * (u64)b * n + r] = is_inapplicable ? 0 : TAPE_BA;
+                     aux_out[(3 * (u64)b + 1) * n + r] = 0;
+                     aux_out[(3 * (u64)b + 2) * n + r] = 0)
+        default: pc += count; break;
+        }
+    }
+}
+
+// data[c][p] *= factor · base^i, where `i` is `p` with its bits reversed.
+__global__ void k_scale_powers_bitrev(u64 *data, u64 ncols, int log_n, u64 base, u64 factor) {
+    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u64 n = 1ull << log_n;
+    if (t >= ncols * n) return;
+    u64 i = log_n ? __brevll(t & (n - 1)) >> (64 - log_n) : 0;
+    data[t] = mont_mul(data[t], mont_mul(factor, fpow(base, i)));
+}
+
+// Splits polynomials into segments: coefficient `i` of segment `j` is
+// coefficient `j + num_segments · i` of the source, or zero beyond its end.
+// Source and segments are columns of coefficients in bit-reversed order, of
+// lengths 2^log_n and 2^log_l; every source column gives `num_segments`
+// neighboring columns per segment: segment `j` of column `c` is column
+// `j * ncols + c`.
+__global__ void k_split_segments(const u64 *src, u64 ncols, int log_n, u64 *dst, int log_l,
+                                 u64 num_segments) {
+    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u64 l = 1ull << log_l;
+    if (t >= num_segments * ncols * l) return;
+    u64 p = t & (l - 1), column = t >> log_l;
+    u64 c = column % ncols, j = column / ncols;
+    u64 i = log_l ? __brevll(p) >> (64 - log_l) : 0;
+    u64 source_index = j + num_segments * i;
+    u64 value = 0;
+    if (source_index < (1ull << log_n))
+        value = src[(c << log_n) + (log_n ? __brevll(source_index) >> (64 - log_n) : 0)];
+    dst[t] = value;
+}
+
+// dst[positions[k]] += values[k]
+__global__ void k_poke_add(u64 *dst, const u64 *positions, const u64 *values, u64 count) {
+    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= count) return;
+    dst[positions[t]] = fadd(dst[positions[t]], values[t]);
+}
+
+// segment[c][p] += next[c][p] · factor · base^i, where `i` is `p` with its
+// bits reversed: the randomization of a quotient segment with the next one.
+__global__ void k_add_scaled_powers_bitrev(u64 *segment, const u64 *next, u64 ncols, int log_l,
+                                           u64 base, u64 factor) {
+    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u64 l = 1ull << log_l;
+    if (t >= ncols * l) return;
+    u64 i = log_l ? __brevll(t & (l - 1)) >> (64 - log_l) : 0;
+    segment[t] = fadd(segment[t], mont_mul(next[t], mont_mul(factor, fpow(base, i))));
+}
+
+// Zero-extends polynomials from 2^log_l to 2^log_n coefficients, both in
+// bit-reversed order: position `p` becomes `p << (log_n - log_l)`.
+__global__ void k_spread(const u64 *src, u64 *dst, u64 ncols, int log_l, int log_n) {
+    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u64 n = 1ull << log_n;
+    if (t >= ncols * n) return;
+    u64 p = t & (n - 1), c = t >> log_n;
+    int shift = log_n - log_l;
+    dst[t] = (p & ((1ull << shift) - 1)) ? 0 : src[(c << log_l) + (p >> shift)];
+}
+
+// out[k][p] = coefficient k of Σ_c wts[c] · coefs[c][p]: like `k_weighted_sum`,
+// with the result in the same order as the input, as three columns.
+__global__ void k_weighted_sum_columns(const u64 *coefs, u64 ncols, u64 n, const u64 *wts, u64 *out) {
+    u64 p = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= n) return;
+    X acc = X::zero();
+    for (u64 c = 0; c < ncols; c++) acc = acc + ldw(wts, c) * B{coefs[c * n + p]};
+    out[p] = acc.c0;
+    out[n + p] = acc.c1;
+    out[2 * n + p] = acc.c2;
+}
+
+// The values of all columns' polynomials in a few points of a coset of the
+// trace domain, without evaluating them on the entire coset.
+//
+// Let the coset's offset be γ and the points γ·ω^k. A column's coefficients
+// are in bit-reversed order, so the 32 coefficients of block `t` belong to the
+// powers x^(e + (n/32)·j) for j < 32, where `e` is `t` with its bits reversed.
+// With y = x^(n/32), the block contributes x^e · g_t(y) for the polynomial
+// g_t that has the block's coefficients. In the coset's points, y only
+// takes the 32 values γ^(n/32)·ω_32^r: one small transform per block gives
+// g_t in all of them. What remains per point is one multiplication per
+// block.
+//
+// `hi[u]` is γ^(n/32) to the power of the bit-reversed `u`; `tw` holds the
+// powers of ω; `weights[p][t]` is point `p` to the power of the bit-reversed
+// `t`; `residues[p]` is `k mod 32` of point `p`. A thread handles
+// `chunk_blocks` blocks of a column:
+// out[(c * num_chunks + chunk) * num_points + p] is the chunk's contribution.
+#define SPARSE_MAX_POINTS 32
+__global__ void k_sparse_coset_eval(const u64 *coefs, u64 ncols, int log_n, const u64 *hi,
+                                    const u64 *tw, const u64 *weights, const u32 *residues,
+                                    int num_points, u64 chunk_blocks, u64 *out) {
+    const int R = 5;
+    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u64 num_blocks = 1ull << (log_n - R);
+    u64 num_chunks = num_blocks / chunk_blocks;
+    if (t >= ncols * num_chunks) return;
+    u64 c = t / num_chunks, chunk = t % num_chunks;
+    u64 acc[SPARSE_MAX_POINTS];
+    for (int p = 0; p < num_points; p++) acc[p] = 0;
+    for (u64 block = chunk * chunk_blocks; block < (chunk + 1) * chunk_blocks; block++) {
+        const u64 *in = coefs + (c << log_n) + (block << R);
+        u64 v[1 << R];
+        for (int i = 0; i < (1 << R); i++) v[i] = mont_mul(in[i], hi[i]);
+        for (int l = 0; l < R; l++) {
+            int L = 2 << l, half = L >> 1;
+            int shift = log_n - (l + 1);
+            for (int s = 0; s < (1 << R); s += L) {
+                for (int i = 0; i < half; i++) {
+                    u64 u = v[s + i];
+                    u64 w = mont_mul(v[s + i + half], tw[(u64)i << shift]);
+                    v[s + i] = fadd(u, w);
+                    v[s + i + half] = fsub(u, w);
+                }
+            }
+        }
+        for (int p = 0; p < num_points; p++)
+            acc[p] = fadd(acc[p], mont_mul(v[residues[p]], weights[(u64)p * num_blocks + block]));
+    }
+    for (int p = 0; p < num_points; p++) out[t * num_points + p] = acc[p];
+}
+
+// out[c * num_points + p] = Σ_chunk partials[(c * num_chunks + chunk) * num_points + p]
+__global__ void k_sum_chunks(const u64 *partials, u64 ncols, u64 num_chunks, int num_points,
+                             u64 *out) {
+    u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= ncols * num_points) return;
+    u64 c = i / num_points, p = i % num_points;
+    u64 acc = 0;
+    for (u64 chunk = 0; chunk < num_chunks; chunk++)
+        acc = fadd(acc, partials[(c * num_chunks + chunk) * num_points + p]);
+    out[i] = acc;
+}
+
+// dst[k][i] += src[k][i] for three columns: `src` has `len` rows, `dst` has
+// `dst_len`.
+__global__ void k_add_columns(u64 *dst, u64 dst_len, const u64 *src, u64 len) {
+    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= 3 * len) return;
+    u64 k = t / len, i = t % len;
+    dst[k * dst_len + i] = fadd(dst[k * dst_len + i], src[t]);
+}
+
+// The linear combination of the trace-randomized columns of two tables, as a
+// polynomial with 2n coefficients in bit-reversed order, from the weighted
+// sums of the tables' interpolants (`sums_*`, n coefficients in bit-reversed
+// order) and of their trace randomizers (`rand_*`, n coefficients in natural
+// order), all as three columns:
+//
+//   interpolants + (x^n - 1) · randomizers
+//
+// Coefficient `j < n` is at position `2q` and coefficient `n + j` at position
+// `2q + 1`, where `q` is `j` with its bits reversed.
+__global__ void k_combine_randomized(const u64 *sums_0, const u64 *sums_1, const u64 *rand_0,
+                                     const u64 *rand_1, int log_n, u64 *out) {
+    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u64 n = 1ull << log_n;
+    if (t >= 3 * n) return;
+    u64 k = t >> log_n, q = t & (n - 1);
+    u64 j = log_n ? __brevll(q) >> (64 - log_n) : 0;
+    u64 randomizer = fadd(rand_0[k * n + j], rand_1[k * n + j]);
+    u64 *o = out + k * 2 * n + 2 * q;
+    o[0] = fsub(fadd(sums_0[t], sums_1[t]), randomizer);
+    o[1] = randomizer;
+}
+
+#include "extension.cuh"
+
+// Row `rows[k]` of a column-major table, for all `k`, row-major.
+__global__ void k_gather_rows(const u64 *table, u64 ncols, u64 n, const u64 *rows, u64 num_rows,
+                              u64 *out) {
+    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= num_rows * ncols) return;
+    u64 k = t / ncols, c = t % ncols;
+    out[t] = table[c * n + rows[k]];
+}
+
+__global__ void k_bitrev(const u64 *in, u64 *out, u64 ncols, int log_n) {
+    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u64 n = 1ull << log_n;
+    if (t >= ncols * n) return;
+    u64 col = t >> log_n, i = t & (n - 1);
+    u64 r = __brevll(i) >> (64 - log_n);
+    out[col * n + r] = in[t];
+}
+
+__global__ void k_mulbench(u64 *a, u64 n, int iters) {
+    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n) return;
+    u64 x = a[t], y = x;
+    for (int k = 0; k < iters; k++) x = mont_mul(x, y);
+    a[t] = x;
+}
+
+
+template <int R>
+static void ntt_dit_pass(const u64 *src, u64 *data, u64 ncols, int log_n, int lm, const u64 *tw,
+                         const u64 *lo, const u64 *hi) {
+    unsigned g = grid(ncols * ((1ull << log_n) >> R));
+    k_ntt_dit_pass<R><<<g, 256>>>(src, data, ncols, log_n, lm, tw, lo, hi);
+}
+
+// The twiddle factors for evaluating on the coset with the given offset
+// without scaling the coefficients first: the butterflies of the layer with
+// blocks of m elements multiply by offset^(n/m) · ω_m^k for k < m/2, where
+// the unscaled transform multiplies by ω_m^k. The layer's factors start at
+// index m/2 - 1; `tw[i]` is ω_n^i.
+__global__ void k_scaled_twiddles(u64 *out, int log_n, const u64 *tw, u64 offset) {
+    u64 e = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u64 n = 1ull << log_n;
+    if (e + 1 >= n) return;
+    int layer = 63 - __clzll(e + 1);
+    u64 k = e + 1 - (1ull << layer);
+    u64 scale = fpow(offset, n >> (layer + 1));
+    out[e] = mont_mul(scale, tw[k << (log_n - layer - 1)]);
+}
+
+// R layers of the shared-memory NTT, from local layer `la` on, for one set of
+// 2^R elements, which are 2^la apart in their group. Like `k_ntt_dit_pass`,
+// with shared memory in place of global memory.
+template <int R>
+__device__ __forceinline__ void smem_stage(u64 *sm, int task, int la, int K, int log_g, u64 q,
+                                           u64 j0, int log_n, int lm, const u64 *tw) {
+    int g = task & ((1 << log_g) - 1);
+    int r = task >> log_g;
+    int qs = 1 << la;
+    int jl = r & (qs - 1);
+    int base = ((r >> la) << (la + R)) + jl;
+    u64 v[1 << R];
+    for (int k = 0; k < (1 << R); k++) v[k] = sm[((base + k * qs) << log_g) + g];
+    for (int l = 0; l < R; l++) {
+        int L = 2 << l, half = L >> 1;
+        // the twiddles of the layer with blocks of 2^b elements start at
+        // index 2^(b-1) - 1
+        u64 first_twiddle = (1ull << (lm - K + la + l)) - 1;
+        for (int s = 0; s < (1 << R); s += L) {
+            for (int i = 0; i < half; i++) {
+                u64 pos = (u64)(jl + i * qs) * q + j0 + g;
+                u64 u = v[s + i];
+                u64 w = mont_mul(v[s + i + half], tw[first_twiddle + pos]);
+                v[s + i] = fadd(u, w);
+                v[s + i + half] = fsub(u, w);
+            }
+        }
+    }
+    for (int k = 0; k < (1 << R); k++) sm[((base + k * qs) << log_g) + g] = v[k];
+}
+
+// Like `k_ntt_dit_pass`, but for K layers at once, in shared memory, and with
+// twiddle factors that are scaled such that the evaluations are those on a
+// coset; see `k_scaled_twiddles`. A block
+// of threads transforms G groups of 2^K elements each. The elements of a group
+// are 2^(lm-K) apart; the G groups are neighbors, which makes for contiguous
+// runs of G elements in global memory. The layers are done in two stages of
+// RA and K - RA layers, each of which keeps its elements in registers.
+template <int RA, int RB>
+__global__ void k_ntt_dit_smem(const u64 *src, u64 *data, u64 ncols, int log_n, int lm, int log_g,
+                               const u64 *tw, const u64 *lo, const u64 *hi) {
+    extern __shared__ u64 sm[];
+    const int K = RA + RB;
+    const u64 n = 1ull << log_n;
+    const int G = 1 << log_g;
+    const u64 q = 1ull << (lm - K);
+    const u64 per_col = n >> (K + log_g);
+    u64 col = blockIdx.x / per_col, idx = blockIdx.x % per_col;
+    u64 j0 = (idx & ((q >> log_g) - 1)) << log_g;
+    u64 block = idx >> (lm - K - log_g);
+    u64 first = col * n + (block << lm) + j0;
+    const int total = (1 << K) << log_g;
+    for (int e = threadIdx.x; e < total; e += blockDim.x) {
+        u64 i = e >> log_g, g = e & (G - 1);
+        sm[e] = src[first + i * q + g];
+    }
+    __syncthreads();
+    for (int task = threadIdx.x; task < (total >> RA); task += blockDim.x)
+        smem_stage<RA>(sm, task, 0, K, log_g, q, j0, log_n, lm, tw);
+    __syncthreads();
+    if (RB > 0) {
+        for (int task = threadIdx.x; task < (total >> RB); task += blockDim.x)
+            smem_stage<RB>(sm, task, RA, K, log_g, q, j0, log_n, lm, tw);
+        __syncthreads();
+    }
+    for (int e = threadIdx.x; e < total; e += blockDim.x) {
+        u64 i = e >> log_g, g = e & (G - 1);
+        data[first + i * q + g] = sm[e];
+    }
+}
+
+template <int RA, int RB>
+static void ntt_dit_smem(const u64 *src, u64 *data, u64 ncols, int log_n, int lm, int log_g,
+                         const u64 *tw, const u64 *lo, const u64 *hi) {
+    static bool attribute_is_set = false;
+    if (!attribute_is_set) {
+        CHK(cudaFuncSetAttribute(k_ntt_dit_smem<RA, RB>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, 64 << 10));
+        attribute_is_set = true;
+    }
+    int total = (1 << (RA + RB)) << log_g;
+    int tasks = total >> (RB > 0 && RB < RA ? RB : RA);
+    unsigned threads = tasks >= 256 ? 256 : tasks >= 64 ? 64 : 32;
+    u64 blocks = ncols * ((1ull << log_n) >> (RA + RB + log_g));
+    k_ntt_dit_smem<RA, RB><<<(unsigned)blocks, threads, (size_t)total * 8>>>(
+        src, data, ncols, log_n, lm, log_g, tw, lo, hi);
+}
+
+// The inverse direction of `smem_stage`: R layers of a decimation-in-frequency
+// transform, from local layer `la + R - 1` down to `la`.
+template <int R>
+__device__ __forceinline__ void smem_stage_dif(u64 *sm, int task, int la, int K, int log_g, u64 q,
+                                               u64 j0, int lm, const u64 *tw) {
+    int g = task & ((1 << log_g) - 1);
+    int r = task >> log_g;
+    int qs = 1 << la;
+    int jl = r & (qs - 1);
+    int base = ((r >> la) << (la + R)) + jl;
+    u64 v[1 << R];
+    for (int k = 0; k < (1 << R); k++) v[k] = sm[((base + k * qs) << log_g) + g];
+    for (int l = R - 1; l >= 0; l--) {
+        int L = 2 << l, half = L >> 1;
+        u64 first_twiddle = (1ull << (lm - K + la + l)) - 1;
+        for (int s = 0; s < (1 << R); s += L) {
+            for (int i = 0; i < half; i++) {
+                u64 pos = (u64)(jl + i * qs) * q + j0 + g;
+                u64 u = v[s + i], w = v[s + i + half];
+                v[s + i] = fadd(u, w);
+                v[s + i + half] = mont_mul(fsub(u, w), tw[first_twiddle + pos]);
+            }
+        }
+    }
+    for (int k = 0; k < (1 << R); k++) sm[((base + k * qs) << log_g) + g] = v[k];
+}
+
+// Like `k_ntt_dit_smem`, in the other direction: turns values in natural
+// order into the coefficients, in bit-reversed order, of the transform with
+// the given twiddle factors, times `scale` if that is not zero.
+template <int RA, int RB>
+__global__ void k_ntt_dif_smem(u64 *data, u64 ncols, int log_n, int lm, int log_g, const u64 *tw,
+                               u64 scale) {
+    extern __shared__ u64 sm[];
+    const int K = RA + RB;
+    const u64 n = 1ull << log_n;
+    const int G = 1 << log_g;
+    const u64 q = 1ull << (lm - K);
+    const u64 per_col = n >> (K + log_g);
+    u64 col = blockIdx.x / per_col, idx = blockIdx.x % per_col;
+    u64 j0 = (idx & ((q >> log_g) - 1)) << log_g;
+    u64 block = idx >> (lm - K - log_g);
+    u64 first = col * n + (block << lm) + j0;
+    const int total = (1 << K) << log_g;
+    for (int e = threadIdx.x; e < total; e += blockDim.x) {
+        u64 i = e >> log_g, g = e & (G - 1);
+        sm[e] = data[first + i * q + g];
+    }
+    __syncthreads();
+    if (RB > 0) {
+        for (int task = threadIdx.x; task < (total >> RB); task += blockDim.x)
+            smem_stage_dif<RB>(sm, task, RA, K, log_g, q, j0, lm, tw);
+        __syncthreads();
+    }
+    for (int task = threadIdx.x; task < (total >> RA); task += blockDim.x)
+        smem_stage_dif<RA>(sm, task, 0, K, log_g, q, j0, lm, tw);
+    __syncthreads();
+    for (int e = threadIdx.x; e < total; e += blockDim.x) {
+        u64 i = e >> log_g, g = e & (G - 1);
+        data[first + i * q + g] = scale ? mont_mul(sm[e], scale) : sm[e];
+    }
+}
+
+template <int RA, int RB>
+static void ntt_dif_smem(u64 *data, u64 ncols, int log_n, int lm, int log_g, const u64 *tw,
+                         u64 scale) {
+    static bool attribute_is_set = false;
+    if (!attribute_is_set) {
+        CHK(cudaFuncSetAttribute(k_ntt_dif_smem<RA, RB>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, 64 << 10));
+        attribute_is_set = true;
+    }
+    int total = (1 << (RA + RB)) << log_g;
+    int tasks = total >> (RB > 0 && RB < RA ? RB : RA);
+    unsigned threads = tasks >= 256 ? 256 : tasks >= 64 ? 64 : 32;
+    u64 blocks = ncols * ((1ull << log_n) >> (RA + RB + log_g));
+    k_ntt_dif_smem<RA, RB><<<(unsigned)blocks, threads, (size_t)total * 8>>>(data, ncols, log_n, lm,
+                                                                             log_g, tw, scale);
+}
+
+// The layers per pass of the shared-memory NTT: the first pass works on
+// contiguous elements, the others on groups of elements that are far apart.
+static int smem_passes(int log_n, int *layers) {
+    const int MAX_FIRST = 11, LATER = 10;
+    int num_later = 0, first = log_n;
+    while (first > MAX_FIRST) {
+        first -= LATER;
+        num_later++;
+    }
+    layers[0] = first;
+    for (int i = 1; i <= num_later; i++) layers[i] = LATER;
+    return 1 + num_later;
+}
+
+// out[t] = base^e, where `e` is `t` with its `log_len` bits reversed, shifted
+// left by `shift`.
+__global__ void k_powers_bitrev(u64 *out, int log_len, int shift, u64 base) {
+    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (1ull << log_len)) return;
+    u64 e = log_len ? __brevll(t) >> (64 - log_len) : 0;
+    out[t] = fpow(base, e << shift);
+}
+
+extern "C" {
+void gpu_init(const unsigned char *lut, const u64 *rc, const u32 *mds) {
+    CHK(cudaMemcpyToSymbol(LUT, lut, 256));
+    CHK(cudaMemcpyToSymbol(RC, rc, 80 * 8));
+    CHK(cudaMemcpyToSymbol(MDS, mds, 16 * 4));
+}
+u64 *gpu_alloc(u64 bytes) { void *p; CHK(cudaMalloc(&p, bytes)); return (u64 *)p; }
+void gpu_free(u64 *p) { CHK(cudaFree(p)); }
+u64 *host_alloc_pinned(u64 bytes) { void *p; CHK(cudaMallocHost(&p, bytes)); return (u64 *)p; }
+void gpu_upload(u64 *dev, const u64 *host, u64 bytes) { CHK(cudaMemcpy(dev, host, bytes, cudaMemcpyHostToDevice)); }
+void gpu_download(u64 *host, const u64 *dev, u64 bytes) { CHK(cudaMemcpy(host, dev, bytes, cudaMemcpyDeviceToHost)); }
+u64 gpu_free_bytes() {
+    size_t free_bytes, total_bytes;
+    CHK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    return free_bytes;
+}
+void gpu_sync() { CHK(cudaDeviceSynchronize()); }
+void gpu_hash_rows(const u64 *cols, int ncols, u64 nrows, u64 *out, u64 one, u64 out_stride,
+                   u64 out_offset) {
+    k_hash_rows<<<grid(nrows), 256>>>(cols, ncols, nrows, out, one, out_stride, out_offset);
+    CHK(cudaDeviceSynchronize());
+}
+// digests: buffer of 2*n_leafs*5 u64; leafs at [n_leafs, 2 n_leafs), node i = hash(2i, 2i+1)
+void gpu_merkle(u64 *tree, u64 n_leafs, u64 one) {
+    for (u64 n = n_leafs / 2; n >= 1; n /= 2) {
+        k_merkle_layer<<<grid(n), 256>>>(tree + 2 * n * 5, tree + n * 5, n, one);
+    }
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_ntt(u64 *data, u64 ncols, int log_n, const u64 *tw, int max_radix) {
+    int lm = log_n;
+    u64 n = 1ull << log_n;
+    while (lm > 0) {
+        int R = lm < max_radix ? lm : max_radix;
+        unsigned g = grid(ncols * (n >> R));
+        if (R == 1) k_ntt_pass<1><<<g, 256>>>(data, ncols, log_n, lm, tw);
+        else if (R == 2) k_ntt_pass<2><<<g, 256>>>(data, ncols, log_n, lm, tw);
+        else if (R == 3) k_ntt_pass<3><<<g, 256>>>(data, ncols, log_n, lm, tw);
+        else if (R == 4) k_ntt_pass<4><<<g, 256>>>(data, ncols, log_n, lm, tw);
+        else if (R == 5) k_ntt_pass<5><<<g, 256>>>(data, ncols, log_n, lm, tw);
+        else k_ntt_pass<6><<<g, 256>>>(data, ncols, log_n, lm, tw);
+        lm -= R;
+    }
+    CHK(cudaDeviceSynchronize());
+}
+// The number of layers of the first pass of `gpu_ntt_dit`. A `max_radix` of
+// 0 selects the shared-memory NTT.
+int gpu_ntt_first_radix(int log_n, int max_radix) {
+    if (max_radix == 0) {
+        int layers[8];
+        smem_passes(log_n, layers);
+        return layers[0];
+    }
+    int R = log_n % max_radix;
+    return R == 0 ? max_radix : R;
+}
+// The tables `lo` and `hi` that scale coefficients by the powers of `offset`
+// in the first pass of `gpu_ntt_dit`; see `k_ntt_dit_pass`.
+void gpu_coset_scaling(u64 *lo, u64 *hi, int log_n, int max_radix, u64 offset) {
+    int R = gpu_ntt_first_radix(log_n, max_radix);
+    k_powers_bitrev<<<grid(1ull << (log_n - R)), 256>>>(lo, log_n - R, 0, offset);
+    k_powers_bitrev<<<grid(1ull << R), 256>>>(hi, R, log_n - R, offset);
+    CHK(cudaDeviceSynchronize());
+}
+// Evaluations (natural order) of the polynomials with coefficients `src`
+// (bit-reversed order), on a coset if `lo` and `hi` are given, into `data`.
+void gpu_scaled_twiddles(u64 *out, int log_n, const u64 *tw, u64 offset) {
+    if (log_n == 0) return;
+    k_scaled_twiddles<<<grid(1ull << log_n), 256>>>(out, log_n, tw, offset);
+    CHK(cudaDeviceSynchronize());
+}
+// With a `max_radix` of 0, `tw` holds the scaled twiddle factors of
+// `gpu_scaled_twiddles`, and `lo` and `hi` are not used.
+void gpu_ntt_dit(const u64 *src, u64 *data, u64 ncols, int log_n, const u64 *tw, const u64 *lo,
+                 const u64 *hi, int max_radix) {
+    if (max_radix == 0 && log_n > 0) {
+        int layers[8];
+        int num_passes = smem_passes(log_n, layers);
+        int lm = 0;
+        for (int pass = 0; pass < num_passes; pass++) {
+            int K = layers[pass];
+            lm += K;
+            // runs of up to 8 elements, limited by the distance of a group's
+            // elements and by 64 KiB of shared memory
+            int log_g = pass == 0 ? 0 : 3;
+            if (log_g > lm - K) log_g = lm - K;
+            while (K + log_g > 13) log_g--;
+            switch (K) {
+            case 1: ntt_dit_smem<1, 0>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
+            case 2: ntt_dit_smem<2, 0>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
+            case 3: ntt_dit_smem<3, 0>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
+            case 4: ntt_dit_smem<4, 0>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
+            case 5: ntt_dit_smem<5, 0>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
+            case 6: ntt_dit_smem<6, 0>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
+            case 7: ntt_dit_smem<4, 3>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
+            case 8: ntt_dit_smem<4, 4>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
+            case 9: ntt_dit_smem<5, 4>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
+            case 10: ntt_dit_smem<5, 5>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
+            default: ntt_dit_smem<6, 5>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
+            }
+            src = data;
+            lo = nullptr;
+        }
+        CHK(cudaDeviceSynchronize());
+        return;
+    }
+    int lm = 0;
+    while (lm < log_n) {
+        int R = lm == 0 ? gpu_ntt_first_radix(log_n, max_radix) : max_radix;
+        lm += R;
+        switch (R) {
+        case 1: ntt_dit_pass<1>(src, data, ncols, log_n, lm, tw, lo, hi); break;
+        case 2: ntt_dit_pass<2>(src, data, ncols, log_n, lm, tw, lo, hi); break;
+        case 3: ntt_dit_pass<3>(src, data, ncols, log_n, lm, tw, lo, hi); break;
+        case 4: ntt_dit_pass<4>(src, data, ncols, log_n, lm, tw, lo, hi); break;
+        case 5: ntt_dit_pass<5>(src, data, ncols, log_n, lm, tw, lo, hi); break;
+        case 6: ntt_dit_pass<6>(src, data, ncols, log_n, lm, tw, lo, hi); break;
+        case 7: ntt_dit_pass<7>(src, data, ncols, log_n, lm, tw, lo, hi); break;
+        default: ntt_dit_pass<8>(src, data, ncols, log_n, lm, tw, lo, hi); break;
+        }
+        src = data;
+        lo = nullptr;
+    }
+    CHK(cudaDeviceSynchronize());
+}
+// The inverse of `gpu_ntt_dit` in its shared-memory mode: values in natural
+// order to coefficients in bit-reversed order, times `scale`. `tw` holds the
+// twiddle factors of `gpu_scaled_twiddles` for the inverse generator.
+void gpu_ntt_dif(u64 *data, u64 ncols, int log_n, const u64 *tw, u64 scale) {
+    if (log_n == 0) abort();
+    int layers[8];
+    int num_passes = smem_passes(log_n, layers);
+    // the layers are undone from the last to the first
+    int lm = log_n;
+    for (int pass = num_passes - 1; pass >= 0; pass--) {
+        int K = layers[pass];
+        int log_g = pass == 0 ? 0 : 3;
+        if (log_g > lm - K) log_g = lm - K;
+        while (K + log_g > 13) log_g--;
+        u64 pass_scale = pass == 0 ? scale : 0;
+        switch (K) {
+        case 1: ntt_dif_smem<1, 0>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
+        case 2: ntt_dif_smem<2, 0>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
+        case 3: ntt_dif_smem<3, 0>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
+        case 4: ntt_dif_smem<4, 0>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
+        case 5: ntt_dif_smem<5, 0>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
+        case 6: ntt_dif_smem<6, 0>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
+        case 7: ntt_dif_smem<4, 3>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
+        case 8: ntt_dif_smem<4, 4>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
+        case 9: ntt_dif_smem<5, 4>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
+        case 10: ntt_dif_smem<5, 5>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
+        default: ntt_dif_smem<6, 5>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
+        }
+        lm -= K;
+    }
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_add_randomizers(u64 *coefs, int log_n, u64 col_first, u64 ncols, u64 len, const u64 *rand,
+                         u64 factor) {
+    k_add_randomizers<<<grid(ncols * len), 256>>>(coefs, log_n, col_first, ncols, len, rand, factor);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_scale(u64 *data, u64 count, u64 factor) {
+    k_scale<<<grid(count), 256>>>(data, count, factor);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_deinterleave3(const u64 *in, u64 *out, u64 ncols, u64 n) {
+    k_deinterleave3<<<grid(ncols * n), 256>>>(in, out, ncols, n);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_weighted_sum(const u64 *coefs, u64 ncols, int log_n, const u64 *wts, u64 *out) {
+    k_weighted_sum<<<grid(1ull << log_n), 256>>>(coefs, ncols, log_n, wts, out);
+    CHK(cudaDeviceSynchronize());
+}
+// out[c * npoints + k] = Σ_p coefs[c][p] · vecs[k][p]; `scratch` holds
+// 3 · (n / block_len) · ncols · npoints words.
+void gpu_inner_products(const u64 *coefs, u64 ncols, u64 n, u64 block_len, const u64 *vecs,
+                        int npoints, u64 *scratch, u64 *out) {
+    if (npoints > 4) abort();
+    u64 num_blocks = n / block_len;
+    size_t shared_bytes = (size_t)npoints * 3 * block_len * 8;
+    k_inner_products<<<(unsigned)num_blocks, 256, shared_bytes>>>(coefs, ncols, n, block_len, vecs,
+                                                                  npoints, scratch);
+    CHK(cudaGetLastError());
+    k_sum_partials<<<grid(ncols * npoints), 256>>>(scratch, num_blocks, ncols * npoints, out);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_reduce_short(const u64 *coefs, u64 ncols, int log_n, int log_len, const u64 *cp,
+                      int num_tables, u64 *out) {
+    if (num_tables > 4) abort();
+    k_reduce_short<<<grid(ncols << log_len), 256>>>(coefs, ncols, log_n, log_len, cp, num_tables, out);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_gather_digests(const u64 *digests, const u64 *idx, u64 count, u64 *out) {
+    k_gather_digests<<<grid(count * 5), 256>>>(digests, idx, count, out);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_zero(u64 *p, u64 bytes) { CHK(cudaMemset(p, 0, bytes)); }
+void gpu_scatter_poly(const u64 *in, u64 len, u64 *out, int log_n) {
+    k_scatter_poly<<<grid(3 * len), 256>>>(in, len, out, log_n);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_deep(const u64 *cws, int log_n, u64 offset, u64 generator, const u64 *comps, int num_comps,
+              u64 *out) {
+    k_deep<<<grid(1ull << log_n), 256>>>(cws, log_n, offset, generator, comps, num_comps, out);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_xfe_leafs(const u64 *cw, u64 n, u64 *leafs) {
+    k_xfe_leafs<<<grid(n), 256>>>(cw, n, leafs);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_fri_fold(const u64 *cw, u64 n, u64 offset_inv, u64 generator_inv, const u64 *ch,
+                  u64 two_inv, u64 *out) {
+    k_fri_fold<<<grid(n / 2), 256>>>(cw, n, offset_inv, generator_inv, ch, two_inv, out);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_powers(u64 *out, u64 len, u64 base, u64 scale) {
+    k_powers<<<grid(len), 256>>>(out, len, base, scale);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_xpowers_bitrev(u64 *out, int log_n, const u64 *z) {
+    k_xpowers_bitrev<<<grid(1ull << log_n), 256>>>(out, log_n, z[0], z[1], z[2]);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_air_tape(const u64 *main, const u64 *aux, u64 n, u64 unit_distance, const u64 *chal,
+                  const u64 *wt, const u64 *tape, u32 tape_len, const u64 *consts,
+                  u64 coset_offset, const u64 *tw, u64 cons_zinv, u64 omega_inv, u64 *out,
+                  u64 out_stride, u64 out_offset) {
+    k_air_tape<<<grid(n), 256>>>(main, aux, n, unit_distance, chal, wt, tape, tape_len, consts,
+                                 coset_offset, tw, cons_zinv, omega_inv, out, out_stride,
+                                 out_offset);
+    CHK(cudaGetLastError());
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_fill_tape(u64 *main, const u64 *aux, u64 *aux_out, u64 n, const u64 *chal,
+                   const u64 *tape, u32 tape_len, const u64 *consts, int is_dual_row) {
+    if (tape_len == 0) return;
+    k_fill_tape<<<grid(n), 256>>>(main, aux, aux_out, n, chal, tape, tape_len, consts, is_dual_row);
+    CHK(cudaGetLastError());
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_copy(u64 *dst, const u64 *src, u64 bytes) {
+    CHK(cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToDevice));
+}
+void gpu_scale_powers_bitrev(u64 *data, u64 ncols, int log_n, u64 base, u64 factor) {
+    k_scale_powers_bitrev<<<grid(ncols << log_n), 256>>>(data, ncols, log_n, base, factor);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_split_segments(const u64 *src, u64 ncols, int log_n, u64 *dst, int log_l, u64 num_segments) {
+    k_split_segments<<<grid((num_segments * ncols) << log_l), 256>>>(src, ncols, log_n, dst, log_l,
+                                                                     num_segments);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_poke_add(u64 *dst, const u64 *positions, const u64 *values, u64 count) {
+    if (count == 0) return;
+    k_poke_add<<<grid(count), 256>>>(dst, positions, values, count);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_add_scaled_powers_bitrev(u64 *segment, const u64 *next, u64 ncols, int log_l, u64 base,
+                                  u64 factor) {
+    k_add_scaled_powers_bitrev<<<grid(ncols << log_l), 256>>>(segment, next, ncols, log_l, base,
+                                                              factor);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_spread(const u64 *src, u64 *dst, u64 ncols, int log_l, int log_n) {
+    k_spread<<<grid(ncols << log_n), 256>>>(src, dst, ncols, log_l, log_n);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_weighted_sum_columns(const u64 *coefs, u64 ncols, u64 n, const u64 *wts, u64 *out) {
+    k_weighted_sum_columns<<<grid(n), 256>>>(coefs, ncols, n, wts, out);
+    CHK(cudaDeviceSynchronize());
+}
+// out[c * num_points + p] is the value of column `c` in point `p`; `scratch`
+// holds ncols · (n / 32 / chunk_blocks) · num_points words. See
+// `k_sparse_coset_eval`.
+void gpu_sparse_coset_eval(const u64 *coefs, u64 ncols, int log_n, const u64 *hi, const u64 *tw,
+                           const u64 *weights, const u32 *residues, int num_points,
+                           u64 chunk_blocks, u64 *scratch, u64 *out) {
+    if (num_points > SPARSE_MAX_POINTS || log_n < 5) abort();
+    u64 num_chunks = (1ull << (log_n - 5)) / chunk_blocks;
+    k_sparse_coset_eval<<<grid(ncols * num_chunks), 256>>>(coefs, ncols, log_n, hi, tw, weights,
+                                                           residues, num_points, chunk_blocks,
+                                                           scratch);
+    CHK(cudaGetLastError());
+    k_sum_chunks<<<grid(ncols * num_points), 256>>>(scratch, ncols, num_chunks, num_points, out);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_powers_bitrev(u64 *out, int log_len, int shift, u64 base) {
+    k_powers_bitrev<<<grid(1ull << log_len), 256>>>(out, log_len, shift, base);
+    CHK(cudaDeviceSynchronize());
+}
+// The log derivatives among the auxiliary table's columns, part 1: writes
+// the rows' terms to the columns and the sums of chunks of rows to `sums`.
+void gpu_ext_sums(const u64 *columns, u64 num_columns, const u64 *main, u64 n, const u64 *chal,
+                  const u64 *instr, u64 *aux, u64 chunk_len, u64 *sums) {
+    ExtCtx c = {main, n, chal, aux, instr};
+    u64 num_batches = (n + EXT_BATCH_ROWS - 1) / EXT_BATCH_ROWS;
+    k_ext_terms<<<grid(num_columns * num_batches), 256>>>(columns, num_columns, c, aux);
+    CHK(cudaGetLastError());
+    k_ext_sum_chunks<<<grid(num_columns * (n / chunk_len)), 256>>>(columns, num_columns, aux, n,
+                                                                  chunk_len, sums);
+    CHK(cudaDeviceSynchronize());
+}
+// Part 2: the running sums, given the running sum from before every chunk.
+void gpu_ext_sum_fill(const u64 *columns, u64 num_columns, u64 *aux, u64 n, u64 chunk_len,
+                      const u64 *initials) {
+    k_ext_sum_fill<<<grid(num_columns * (n / chunk_len)), 256>>>(columns, num_columns, aux, n,
+                                                                chunk_len, initials);
+    CHK(cudaDeviceSynchronize());
+}
+// The other columns, part 1: the compositions of the maps of chunks of rows.
+void gpu_ext_affine_chunks(const u64 *columns, u64 num_columns, const u64 *main, u64 n,
+                           const u64 *chal, const u64 *instr, const u64 *aux, u64 chunk_len,
+                           u64 *out) {
+    ExtCtx c = {main, n, chal, aux, instr};
+    k_ext_affine_chunks<<<grid(num_columns * (n / chunk_len)), 256>>>(columns, num_columns, c,
+                                                                     chunk_len, out);
+    CHK(cudaGetLastError());
+    CHK(cudaDeviceSynchronize());
+}
+// Part 2: the running values, given the running value from before every
+// chunk.
+void gpu_ext_affine_fill(const u64 *columns, u64 num_columns, const u64 *main, u64 n,
+                         const u64 *chal, const u64 *instr, u64 *aux, u64 chunk_len,
+                         const u64 *initials) {
+    ExtCtx c = {main, n, chal, aux, instr};
+    k_ext_affine_fill<<<grid(num_columns * (n / chunk_len)), 256>>>(columns, num_columns, c,
+                                                                   chunk_len, initials, aux);
+    CHK(cudaGetLastError());
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_add_columns(u64 *dst, u64 dst_len, const u64 *src, u64 len) {
+    if (len == 0) return;
+    k_add_columns<<<grid(3 * len), 256>>>(dst, dst_len, src, len);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_combine_randomized(const u64 *sums_0, const u64 *sums_1, const u64 *rand_0,
+                            const u64 *rand_1, int log_n, u64 *out) {
+    k_combine_randomized<<<grid(3ull << log_n), 256>>>(sums_0, sums_1, rand_0, rand_1, log_n, out);
+    CHK(cudaDeviceSynchronize());
+}
+// The same two parts, where the first keeps what the second needs in
+// `prefixes` (six words per row of every column) instead of evaluating the
+// rows' maps a second time.
+void gpu_ext_affine_prefixes(const u64 *columns, u64 num_columns, const u64 *main, u64 n,
+                             const u64 *chal, const u64 *instr, const u64 *aux, u64 chunk_len,
+                             u64 *prefixes, u64 *out) {
+    ExtCtx c = {main, n, chal, aux, instr};
+    k_ext_affine_prefixes<<<grid(num_columns * (n / chunk_len)), 256>>>(columns, num_columns, c,
+                                                                       chunk_len, prefixes, out);
+    CHK(cudaGetLastError());
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_ext_affine_apply(const u64 *columns, u64 num_columns, u64 n, u64 chunk_len,
+                          const u64 *prefixes, const u64 *initials, u64 *aux) {
+    k_ext_affine_apply<<<grid(num_columns * n), 256>>>(columns, num_columns, n, chunk_len, prefixes,
+                                                       initials, aux);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_gather_rows(const u64 *table, u64 ncols, u64 n, const u64 *rows, u64 num_rows, u64 *out) {
+    k_gather_rows<<<grid(num_rows * ncols), 256>>>(table, ncols, n, rows, num_rows, out);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_bitrev(const u64 *in, u64 *out, u64 ncols, int log_n) {
+    k_bitrev<<<grid(ncols << log_n), 256>>>(in, out, ncols, log_n);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_mulbench(u64 *a, u64 n, int iters) {
+    k_mulbench<<<grid(n), 256>>>(a, n, iters);
+    CHK(cudaDeviceSynchronize());
+}
+}

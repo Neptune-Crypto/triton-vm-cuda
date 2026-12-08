@@ -1,0 +1,260 @@
+//! Raw bindings to the CUDA kernels in `cuda/kernels.cu`.
+//!
+//! All field elements are passed as raw `u64`s in Montgomery representation,
+//! which is the in-memory representation of `BFieldElement`. Tables are
+//! column-major.
+
+unsafe extern "C" {
+    pub fn gpu_init(lut: *const u8, rc: *const u64, mds: *const u32);
+    pub fn gpu_alloc(bytes: u64) -> *mut u64;
+    pub fn gpu_free(p: *mut u64);
+    pub fn gpu_free_bytes() -> u64;
+    pub fn host_alloc_pinned(bytes: u64) -> *mut u64;
+    pub fn gpu_upload(dev: *mut u64, host: *const u64, bytes: u64);
+    pub fn gpu_download(host: *mut u64, dev: *const u64, bytes: u64);
+    pub fn gpu_hash_rows(
+        cols: *const u64,
+        ncols: i32,
+        nrows: u64,
+        out: *mut u64,
+        one: u64,
+        out_stride: u64,
+        out_offset: u64,
+    );
+    pub fn gpu_ntt_first_radix(log_n: i32, max_radix: i32) -> i32;
+    pub fn gpu_scaled_twiddles(out: *mut u64, log_n: i32, tw: *const u64, offset: u64);
+    pub fn gpu_coset_scaling(lo: *mut u64, hi: *mut u64, log_n: i32, max_radix: i32, offset: u64);
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_ntt_dit(
+        src: *const u64,
+        data: *mut u64,
+        ncols: u64,
+        log_n: i32,
+        tw: *const u64,
+        lo: *const u64,
+        hi: *const u64,
+        max_radix: i32,
+    );
+    pub fn gpu_ntt_dif(data: *mut u64, ncols: u64, log_n: i32, tw: *const u64, scale: u64);
+    pub fn gpu_add_randomizers(
+        coefs: *mut u64,
+        log_n: i32,
+        col_first: u64,
+        ncols: u64,
+        len: u64,
+        rand: *const u64,
+        factor: u64,
+    );
+    pub fn gpu_scale(data: *mut u64, count: u64, factor: u64);
+    pub fn gpu_deinterleave3(inp: *const u64, out: *mut u64, ncols: u64, n: u64);
+    pub fn gpu_merkle(tree: *mut u64, n_leafs: u64, one: u64);
+    pub fn gpu_ntt(data: *mut u64, ncols: u64, log_n: i32, tw: *const u64, max_radix: i32);
+    pub fn gpu_bitrev(inp: *const u64, out: *mut u64, ncols: u64, log_n: i32);
+    pub fn gpu_weighted_sum(
+        coefs: *const u64,
+        ncols: u64,
+        log_n: i32,
+        wts: *const u64,
+        out: *mut u64,
+    );
+    pub fn gpu_inner_products(
+        coefs: *const u64,
+        ncols: u64,
+        n: u64,
+        block_len: u64,
+        vecs: *const u64,
+        npoints: i32,
+        scratch: *mut u64,
+        out: *mut u64,
+    );
+    pub fn gpu_reduce_short(
+        coefs: *const u64,
+        ncols: u64,
+        log_n: i32,
+        log_len: i32,
+        cp: *const u64,
+        num_tables: i32,
+        out: *mut u64,
+    );
+    pub fn gpu_gather_digests(digests: *const u64, idx: *const u64, count: u64, out: *mut u64);
+    pub fn gpu_zero(p: *mut u64, bytes: u64);
+    pub fn gpu_scatter_poly(inp: *const u64, len: u64, out: *mut u64, log_n: i32);
+    pub fn gpu_deep(
+        cws: *const u64,
+        log_n: i32,
+        offset: u64,
+        generator: u64,
+        comps: *const u64,
+        num_comps: i32,
+        out: *mut u64,
+    );
+    pub fn gpu_xfe_leafs(cw: *const u64, n: u64, leafs: *mut u64);
+    pub fn gpu_fri_fold(
+        cw: *const u64,
+        n: u64,
+        offset_inv: u64,
+        generator_inv: u64,
+        ch: *const u64,
+        two_inv: u64,
+        out: *mut u64,
+    );
+    pub fn gpu_powers(out: *mut u64, len: u64, base: u64, scale: u64);
+    pub fn gpu_xpowers_bitrev(out: *mut u64, log_n: i32, z: *const u64);
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_air_tape(
+        main: *const u64,
+        aux: *const u64,
+        n: u64,
+        unit_distance: u64,
+        chal: *const u64,
+        wt: *const u64,
+        tape: *const u64,
+        tape_len: u32,
+        consts: *const u64,
+        coset_offset: u64,
+        tw: *const u64,
+        cons_zinv: u64,
+        omega_inv: u64,
+        out: *mut u64,
+        out_stride: u64,
+        out_offset: u64,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_fill_tape(
+        main: *mut u64,
+        aux: *const u64,
+        aux_out: *mut u64,
+        n: u64,
+        chal: *const u64,
+        tape: *const u64,
+        tape_len: u32,
+        consts: *const u64,
+        is_dual_row: i32,
+    );
+    pub fn gpu_copy(dst: *mut u64, src: *const u64, bytes: u64);
+    pub fn gpu_scale_powers_bitrev(data: *mut u64, ncols: u64, log_n: i32, base: u64, factor: u64);
+    pub fn gpu_split_segments(
+        src: *const u64,
+        ncols: u64,
+        log_n: i32,
+        dst: *mut u64,
+        log_l: i32,
+        num_segments: u64,
+    );
+    pub fn gpu_poke_add(dst: *mut u64, positions: *const u64, values: *const u64, count: u64);
+    pub fn gpu_add_scaled_powers_bitrev(
+        segment: *mut u64,
+        next: *const u64,
+        ncols: u64,
+        log_l: i32,
+        base: u64,
+        factor: u64,
+    );
+    pub fn gpu_spread(src: *const u64, dst: *mut u64, ncols: u64, log_l: i32, log_n: i32);
+    pub fn gpu_weighted_sum_columns(
+        coefs: *const u64,
+        ncols: u64,
+        n: u64,
+        wts: *const u64,
+        out: *mut u64,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_sparse_coset_eval(
+        coefs: *const u64,
+        ncols: u64,
+        log_n: i32,
+        hi: *const u64,
+        tw: *const u64,
+        weights: *const u64,
+        residues: *const u32,
+        num_points: i32,
+        chunk_blocks: u64,
+        scratch: *mut u64,
+        out: *mut u64,
+    );
+    pub fn gpu_powers_bitrev(out: *mut u64, log_len: i32, shift: i32, base: u64);
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_ext_sums(
+        columns: *const u64,
+        num_columns: u64,
+        main: *const u64,
+        n: u64,
+        chal: *const u64,
+        instr: *const u64,
+        aux: *mut u64,
+        chunk_len: u64,
+        sums: *mut u64,
+    );
+    pub fn gpu_ext_sum_fill(
+        columns: *const u64,
+        num_columns: u64,
+        aux: *mut u64,
+        n: u64,
+        chunk_len: u64,
+        initials: *const u64,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_ext_affine_chunks(
+        columns: *const u64,
+        num_columns: u64,
+        main: *const u64,
+        n: u64,
+        chal: *const u64,
+        instr: *const u64,
+        aux: *const u64,
+        chunk_len: u64,
+        out: *mut u64,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_ext_affine_fill(
+        columns: *const u64,
+        num_columns: u64,
+        main: *const u64,
+        n: u64,
+        chal: *const u64,
+        instr: *const u64,
+        aux: *mut u64,
+        chunk_len: u64,
+        initials: *const u64,
+    );
+    pub fn gpu_add_columns(dst: *mut u64, dst_len: u64, src: *const u64, len: u64);
+    pub fn gpu_combine_randomized(
+        sums_0: *const u64,
+        sums_1: *const u64,
+        rand_0: *const u64,
+        rand_1: *const u64,
+        log_n: i32,
+        out: *mut u64,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_ext_affine_prefixes(
+        columns: *const u64,
+        num_columns: u64,
+        main: *const u64,
+        n: u64,
+        chal: *const u64,
+        instr: *const u64,
+        aux: *const u64,
+        chunk_len: u64,
+        prefixes: *mut u64,
+        out: *mut u64,
+    );
+    pub fn gpu_ext_affine_apply(
+        columns: *const u64,
+        num_columns: u64,
+        n: u64,
+        chunk_len: u64,
+        prefixes: *const u64,
+        initials: *const u64,
+        aux: *mut u64,
+    );
+    pub fn gpu_gather_rows(
+        table: *const u64,
+        ncols: u64,
+        n: u64,
+        rows: *const u64,
+        num_rows: u64,
+        out: *mut u64,
+    );
+    pub fn gpu_mulbench(a: *mut u64, n: u64, iters: i32);
+}
