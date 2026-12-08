@@ -75,6 +75,34 @@ pub const CONSTANT_OPERAND: usize = 1 << 15;
 /// base field elements.
 pub const CHALLENGE_OPERAND: usize = 1 << 14;
 
+/// An operand address with this bit set, and none of the above, is an element
+/// of a table: the next two bits are the opcode of the operation that would
+/// load the element, the bits below them are its column.
+pub const TABLE_OPERAND: usize = 1 << 13;
+const TABLE_OPERAND_KIND_SHIFT: usize = 11;
+
+pub const TABLE_OPERAND_COLUMN_MASK: u64 = (1 << TABLE_OPERAND_KIND_SHIFT) - 1;
+
+/// The operands of an encoded operation that are elements of the main table:
+/// where the operand's address is in the operation, and the element's column.
+pub fn main_table_operands(op: u64) -> Vec<(u32, u64)> {
+    let code = (op & 0xFF) as u8;
+    let a_is_operand = code > LD_CONST_X && code != END_SECTION;
+    let b_is_operand = code > LD_CONST_X && code < ACC_B;
+    let is_main_table_element = |address: u64| {
+        let kind_bits = CONSTANT_OPERAND | CHALLENGE_OPERAND | TABLE_OPERAND;
+        let aux_table_bit = usize::from(LD_AUX_CUR) << TABLE_OPERAND_KIND_SHIFT;
+        address & (kind_bits | aux_table_bit) as u64 == TABLE_OPERAND as u64
+    };
+    [(32, a_is_operand), (48, b_is_operand)]
+        .into_iter()
+        .filter(|&(_, is_operand)| is_operand)
+        .map(|(shift, _)| (shift, (op >> shift) & 0xFFFF))
+        .filter(|&(_, address)| is_main_table_element(address))
+        .map(|(shift, address)| (shift, address & TABLE_OPERAND_COLUMN_MASK))
+        .collect()
+}
+
 #[derive(Debug, Copy, Clone)]
 enum Arg {
     None,
@@ -95,9 +123,10 @@ pub struct TapeBuilder {
     ops: Vec<Op>,
     widths: Vec<usize>,
 
-    /// Where the machine finds the values that are constants or challenges:
-    /// those are operands the machine reads from where they are, see
-    /// [`CONSTANT_OPERAND`] and [`CHALLENGE_OPERAND`].
+    /// Where the machine finds the values that are constants, challenges, or
+    /// elements of the tables: those are operands the machine reads from
+    /// where they are, see [`CONSTANT_OPERAND`], [`CHALLENGE_OPERAND`], and
+    /// [`TABLE_OPERAND`].
     pooled: Vec<Option<usize>>,
     pub constants: Vec<u64>,
 
@@ -162,7 +191,13 @@ impl TapeBuilder {
                 self.pooled[value] = Some(CHALLENGE_OPERAND | (3 * index));
                 value
             }
-            _ => self.push(code, width, Arg::Immediate(index), Arg::None),
+            _ => {
+                assert!(code <= LD_AUX_NEXT && index < 1 << TABLE_OPERAND_KIND_SHIFT);
+                let value = self.value(width);
+                let kind = usize::from(code) << TABLE_OPERAND_KIND_SHIFT;
+                self.pooled[value] = Some(TABLE_OPERAND | kind | index);
+                value
+            }
         };
         self.leafs.insert((code, index), value);
         value
@@ -493,6 +528,8 @@ impl TapeBuilder {
                     .fold(0, |word, &field| (word << 16) | field as u64),
             );
         }
+
+        assert!(num_words <= TABLE_OPERAND);
 
         // Operations that follow each other rarely have the same opcode and
         // flags: grouping them into runs with a common header does not pay.

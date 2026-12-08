@@ -152,13 +152,12 @@ fn main() {
     // The auxiliary table's rules read few of the main table's columns:
     // those are kept in a table of their own.
     let mut degree_lowering_tapes = degree_lowering_tapes;
-    let is_main_load =
-        |op: u64| [tape::LD_MAIN_CUR, tape::LD_MAIN_NEXT].contains(&((op & 0xFFFF) as u8));
     let aux_sections = &mut degree_lowering_tapes[1].1;
     let mut main_columns = aux_sections
         .iter()
-        .flat_map(|(tape, _)| tape.ops.iter().filter(|&&op| is_main_load(op)))
-        .map(|op| (op >> 32) & 0xFFFF)
+        .flat_map(|(tape, _)| tape.ops.iter())
+        .flat_map(|&op| tape::main_table_operands(op))
+        .map(|(_, column)| column)
         .collect::<Vec<_>>();
     // The kernels that extend the main table read the original tables'
     // columns by their index.
@@ -166,10 +165,11 @@ fn main() {
     main_columns.sort_unstable();
     main_columns.dedup();
     for (tape, _) in aux_sections.iter_mut() {
-        for op in tape.ops.iter_mut().filter(|op| is_main_load(**op)) {
-            let column = (*op >> 32) & 0xFFFF;
-            let position = main_columns.binary_search(&column).unwrap() as u64;
-            *op = (*op & !(0xFFFF << 32)) | (position << 32);
+        for op in tape.ops.iter_mut() {
+            for (shift, column) in tape::main_table_operands(*op) {
+                let position = main_columns.binary_search(&column).unwrap() as u64;
+                *op = (*op & !(tape::TABLE_OPERAND_COLUMN_MASK << shift)) | (position << shift);
+            }
         }
     }
     tapes += &format!(
@@ -177,6 +177,22 @@ fn main() {
          /// them by their position in this list.\n\
          pub const DEGREE_LOWERING_AUX_MAIN_COLUMNS: &[usize] = &{main_columns:?};\n"
     );
+
+    // The machines' memories are as large as their tapes need them to be.
+    let fill_tape_num_words = degree_lowering_tapes
+        .iter()
+        .flat_map(|(_, sections)| sections.iter().map(|(tape, _)| tape.num_words))
+        .max()
+        .unwrap();
+    std::fs::write(
+        Path::new(&out_dir).join("tape_sizes.cuh"),
+        format!(
+            "#define AIR_TAPE_NUM_WORDS {}\n#define FILL_TAPE_NUM_WORDS {}\n",
+            air_tape.num_words.max(1),
+            fill_tape_num_words.max(1),
+        ),
+    )
+    .unwrap();
 
     for (name, sections) in degree_lowering_tapes {
         let num_words = sections

@@ -19,7 +19,6 @@ use crate::tail::DevicePolys;
 use crate::tapes::AIR_NUM_CONSTRAINTS;
 use crate::tapes::AIR_TAPE;
 use crate::tapes::AIR_TAPE_CONSTANTS;
-use crate::tapes::AIR_TAPE_NUM_WORDS;
 
 /// The offsets of the cosets of the trace domain that make up the quotient
 /// domain.
@@ -70,10 +69,6 @@ pub fn quotient_segments(
     let weights_buf = Buf::from_slice(x_field_element::as_flat_slice(quotient_combination_weights));
     let tape_buf = Buf::from_raw(AIR_TAPE);
     let tape_constants_buf = Buf::from_raw(AIR_TAPE_CONSTANTS);
-    assert!(
-        AIR_TAPE_NUM_WORDS <= 640,
-        "tape needs more memory than the machine has"
-    );
     let quotient_buf = Buf::new(3 * quotient_domain.len());
 
     profiler!(start "calculate quotients");

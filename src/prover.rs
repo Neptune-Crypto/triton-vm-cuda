@@ -196,7 +196,6 @@ impl GpuProver {
         wait_for_gpu();
         let context = Context::new(domains.trace);
         let mut work_main = None;
-        assert!(DEGREE_LOWERING_MAIN_NUM_WORDS.max(DEGREE_LOWERING_AUX_NUM_WORDS) <= 640);
         let num_original_main_columns =
             MasterMainTable::NUM_COLUMNS - DEGREE_LOWERING_MAIN_NUM_COLUMNS;
         let derived_main_columns = DerivedColumns {

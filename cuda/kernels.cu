@@ -544,9 +544,15 @@ __global__ void k_fri_fold(const u64 *cw, u64 n, u64 offset_inv, u64 generator_i
 //
 // A loop over a tape is several times faster than the same computation as
 // straight-line code, which is far too long for the instruction cache.
-#define TAPE_MAX_WORDS 640
+//
+// tape_sizes.cuh, which the build script generates, has the sizes of the
+// machines' memories.
+#include "tape_sizes.cuh"
 
-__device__ __forceinline__ X ldm(const u64 *m, u32 a) { return X{m[a], m[a + 1], m[a + 2]}; }
+// An extension field element whose words are `stride` apart.
+__device__ __forceinline__ X ldm(const u64 *m, u64 stride) {
+    return X{m[0], m[stride], m[2 * stride]};
+}
 __device__ __forceinline__ void stm(u64 *m, u32 d, X v) {
     m[d] = v.c0;
     m[d + 1] = v.c1;
@@ -573,13 +579,24 @@ __device__ __forceinline__ void stm(u64 *m, u32 d, X v) {
     bool to_memory = op & 0x400; \
     u32 d = (op >> 16) & 0xFFFF, a = (op >> 32) & 0xFFFF, b = op >> 48;
 // Where an operand that is not in a register is: in the constants, among
-// the challenges, or in the thread's memory.
+// the challenges, in a table, or in the thread's memory. A table operand
+// says which table and row it is in, see build_tape.rs; the words of an
+// element of the auxiliary table are a column apart.
+#define TAPE_TABLE_OPERAND(x) \
+    ((((x) & 0x1000) ? aux + 3 * (u64)((x) & 0x7FF) * n : main + (u64)((x) & 0x7FF) * n) + \
+     (((x) & 0x800) ? rn : r))
 #define TAPE_OPERAND(x) \
-    (((x) & 0x8000) ? consts + ((x) & 0x3FFF) : ((x) & 0x4000) ? chal + ((x) & 0x3FFF) : m + (x))
+    (((x) & 0x8000)   ? consts + ((x) & 0x3FFF) \
+     : ((x) & 0x4000) ? chal + ((x) & 0x3FFF) \
+     : ((x) & 0x2000) ? TAPE_TABLE_OPERAND(x) \
+                      : m + (x))
+#define TAPE_STRIDE(x) ((((x) & 0xF000) == 0x3000) ? n : 1)
 #define TAPE_BA (a_register == 1 ? last.c0 : a_register == 2 ? before_last.c0 : *TAPE_OPERAND(a))
 #define TAPE_BB (b_register == 1 ? last.c0 : b_register == 2 ? before_last.c0 : *TAPE_OPERAND(b))
-#define TAPE_XA (a_register == 1 ? last : a_register == 2 ? before_last : ldm(TAPE_OPERAND(a), 0))
-#define TAPE_XB (b_register == 1 ? last : b_register == 2 ? before_last : ldm(TAPE_OPERAND(b), 0))
+#define TAPE_XA \
+    (a_register == 1 ? last : a_register == 2 ? before_last : ldm(TAPE_OPERAND(a), TAPE_STRIDE(a)))
+#define TAPE_XB \
+    (b_register == 1 ? last : b_register == 2 ? before_last : ldm(TAPE_OPERAND(b), TAPE_STRIDE(b)))
 #define TAPE_SET_B(expression) \
     { \
         u64 value = (expression); \
@@ -644,7 +661,7 @@ __global__ void k_air_tape(const u64 *main, const u64 *aux, u64 n, u64 unit_dist
     zinv[2] = mont_mul(x_minus_last, cons_zinv);
     zinv[3] = finv(x_minus_last);
 
-    u64 m[TAPE_MAX_WORDS];
+    u64 m[AIR_TAPE_NUM_WORDS];
     X last = X::zero(), before_last = X::zero();
     X quotient = X::zero();
     X acc = X::zero();
@@ -678,7 +695,7 @@ __global__ void k_fill_tape(u64 *main, const u64 *aux, u64 *aux_out, u64 n, cons
     u64 rn = r + 1 < n ? r + 1 : 0;
     bool is_inapplicable = is_dual_row && r == n - 1;
 
-    u64 m[TAPE_MAX_WORDS];
+    u64 m[FILL_TAPE_NUM_WORDS];
     X last = X::zero(), before_last = X::zero();
     u32 pc = 0;
     while (pc < tape_len) {
