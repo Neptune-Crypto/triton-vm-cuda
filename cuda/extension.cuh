@@ -603,19 +603,30 @@ __device__ __forceinline__ void store_aux(u64 *aux, u64 column, u64 n, u64 r, X 
 // The rows' terms of log derivatives: for every column in `columns`, the sum
 // of the row's fractions. A thread handles a batch of rows of one column and
 // inverts all their denominators at once.
+//
+// The batches of 32 neighboring threads interleave: together, they cover
+// 1024 consecutive rows, and row `i` of each of their batches are 32
+// consecutive rows. That makes the threads' reads and writes neighbors.
+// `batch_sums` gets the sum of every batch's terms.
 #define EXT_BATCH_ROWS 32
-__global__ void k_ext_terms(const u64 *columns, u64 num_columns, ExtCtx c, u64 *aux_out) {
+#define EXT_BATCH_GROUP_ROWS (32 * EXT_BATCH_ROWS)
+__device__ __forceinline__ u64 ext_batch_row(u64 batch, int i, u64 n) {
+    if (n < EXT_BATCH_GROUP_ROWS) return batch * EXT_BATCH_ROWS + i;
+    return (batch / 32) * EXT_BATCH_GROUP_ROWS + batch % 32 + 32 * (u64)i;
+}
+__global__ void k_ext_terms(const u64 *columns, u64 num_columns, ExtCtx c, u64 *aux_out,
+                            u64 *batch_sums) {
     u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
     u64 num_batches = (c.n + EXT_BATCH_ROWS - 1) / EXT_BATCH_ROWS;
     if (t >= num_columns * num_batches) return;
     int column = (int)columns[t / num_batches];
-    u64 first_row = (t % num_batches) * EXT_BATCH_ROWS;
+    u64 batch = t % num_batches;
 
     X den[2 * EXT_BATCH_ROWS], num[2 * EXT_BATCH_ROWS], products[2 * EXT_BATCH_ROWS];
     int counts[EXT_BATCH_ROWS];
     int total = 0;
     for (int i = 0; i < EXT_BATCH_ROWS; i++) {
-        u64 r = first_row + i;
+        u64 r = ext_batch_row(batch, i, c.n);
         counts[i] = 0;
         if (r >= c.n) continue;
         X row_den[2], row_num[2];
@@ -642,13 +653,35 @@ __global__ void k_ext_terms(const u64 *columns, u64 num_columns, ExtCtx c, u64 *
     }
 
     int j = 0;
+    X sum = X::zero();
     for (int i = 0; i < EXT_BATCH_ROWS; i++) {
-        u64 r = first_row + i;
+        u64 r = ext_batch_row(batch, i, c.n);
         if (r >= c.n) continue;
         X term = X::zero();
         for (int k = 0; k < counts[i]; k++, j++) term = term + num[j] * den[j];
         store_aux(aux_out, column, c.n, r, term);
+        sum = sum + term;
     }
+    batch_sums[3 * t] = sum.c0;
+    batch_sums[3 * t + 1] = sum.c1;
+    batch_sums[3 * t + 2] = sum.c2;
+}
+
+// out[column index][chunk] = the sum of the column's values in the chunk,
+// from the sums of the batches of `k_ext_terms`. A chunk's batches are
+// neighbors.
+__global__ void k_ext_sum_batches(const u64 *batch_sums, u64 num_columns, u64 num_batches,
+                                  u64 batches_per_chunk, u64 *out) {
+    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u64 num_chunks = num_batches / batches_per_chunk;
+    if (t >= num_columns * num_chunks) return;
+    u64 column_index = t / num_chunks, chunk = t % num_chunks;
+    u64 first = column_index * num_batches + chunk * batches_per_chunk;
+    X sum = X::zero();
+    for (u64 b = first; b < first + batches_per_chunk; b++) sum = sum + ldw(batch_sums, b);
+    out[3 * t] = sum.c0;
+    out[3 * t + 1] = sum.c1;
+    out[3 * t + 2] = sum.c2;
 }
 
 // out[column index][chunk] = the sum of the column's values in the chunk
@@ -679,6 +712,53 @@ __global__ void k_ext_sum_fill(const u64 *columns, u64 num_columns, u64 *aux, u6
     for (u64 r = first_row; r < first_row + chunk_len; r++) {
         sum = sum + ldx(aux, column, n, r);
         store_aux(aux, column, n, r, sum);
+    }
+}
+
+// Like `k_ext_sum_fill`, for chunks of `EXT_FILL_ROWS` rows, and with all
+// reads and writes coalesced: sums of extension field elements are sums of
+// their coefficients, so a block of threads copies a chunk of one
+// coefficient's column to shared memory, where every thread sums up its few
+// rows before the block's first thread adds up the threads' sums. A block
+// handles `chunks_per_block` chunks.
+#define EXT_FILL_ROWS 1024
+__global__ void k_ext_sum_fill_coalesced(const u64 *columns, u64 num_columns, u64 *aux, u64 n,
+                                         const u64 *initials, u64 chunks_per_block) {
+    const int ROWS = EXT_FILL_ROWS, ROWS_PER_THREAD = ROWS / 256;
+    __shared__ u64 tile[ROWS];
+    __shared__ u64 before[256];
+    u64 num_chunks = n / ROWS;
+    for (u64 i = 0; i < chunks_per_block; i++) {
+        // chunks of all coefficients of all columns are numbered consecutively
+        u64 index = blockIdx.x * chunks_per_block + i;
+        u64 chunk = index % num_chunks, coefficient = (index / num_chunks) % 3;
+        u64 column_index = index / (3 * num_chunks);
+        u64 *global = aux + (3 * columns[column_index] + coefficient) * n + chunk * ROWS;
+        for (int e = threadIdx.x; e < ROWS; e += blockDim.x) tile[e] = global[e];
+        __syncthreads();
+
+        u64 *rows = tile + ROWS_PER_THREAD * threadIdx.x;
+        u64 sum = 0;
+        for (int k = 0; k < ROWS_PER_THREAD; k++) {
+            sum = fadd(sum, rows[k]);
+            rows[k] = sum;
+        }
+        before[threadIdx.x] = sum;
+        __syncthreads();
+        // every thread's entry becomes the sum of everything before its rows
+        if (threadIdx.x == 0) {
+            u64 running = initials[3 * (column_index * num_chunks + chunk) + coefficient];
+            for (int t = 0; t < 256; t++) {
+                u64 of_thread = before[t];
+                before[t] = running;
+                running = fadd(running, of_thread);
+            }
+        }
+        __syncthreads();
+        for (int k = 0; k < ROWS_PER_THREAD; k++) rows[k] = fadd(rows[k], before[threadIdx.x]);
+        __syncthreads();
+        for (int e = threadIdx.x; e < ROWS; e += blockDim.x) global[e] = tile[e];
+        __syncthreads();
     }
 }
 

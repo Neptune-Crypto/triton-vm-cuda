@@ -1474,20 +1474,36 @@ void gpu_powers_bitrev(u64 *out, int log_len, int shift, u64 base) {
 // The log derivatives among the auxiliary table's columns, part 1: writes
 // the rows' terms to the columns and the sums of chunks of rows to `sums`.
 void gpu_ext_sums(const u64 *columns, u64 num_columns, const u64 *main, u64 n, const u64 *chal,
-                  const u64 *instr, u64 *aux, u64 chunk_len, u64 *sums) {
+                  const u64 *instr, u64 *aux, u64 chunk_len, u64 *batch_sums, u64 *sums) {
     ExtCtx c = {main, n, chal, aux, instr};
     u64 num_batches = (n + EXT_BATCH_ROWS - 1) / EXT_BATCH_ROWS;
-    k_ext_terms<<<grid(num_columns * num_batches), 256>>>(columns, num_columns, c, aux);
+    k_ext_terms<<<grid(num_columns * num_batches), 256>>>(columns, num_columns, c, aux,
+                                                          batch_sums);
     CHK(cudaGetLastError());
-    k_ext_sum_chunks<<<grid(num_columns * (n / chunk_len)), 256>>>(columns, num_columns, aux, n,
-                                                                  chunk_len, sums);
+    // A chunk consists of entire batches if it consists of entire groups of
+    // interleaved batches.
+    if (n % EXT_BATCH_GROUP_ROWS == 0 && chunk_len % EXT_BATCH_GROUP_ROWS == 0) {
+        u64 num_chunks = n / chunk_len;
+        k_ext_sum_batches<<<grid(num_columns * num_chunks), 256>>>(
+            batch_sums, num_columns, num_batches, chunk_len / EXT_BATCH_ROWS, sums);
+    } else {
+        k_ext_sum_chunks<<<grid(num_columns * (n / chunk_len)), 256>>>(columns, num_columns, aux,
+                                                                      n, chunk_len, sums);
+    }
     CHK(cudaDeviceSynchronize());
 }
 // Part 2: the running sums, given the running sum from before every chunk.
 void gpu_ext_sum_fill(const u64 *columns, u64 num_columns, u64 *aux, u64 n, u64 chunk_len,
                       const u64 *initials) {
-    k_ext_sum_fill<<<grid(num_columns * (n / chunk_len)), 256>>>(columns, num_columns, aux, n,
-                                                                chunk_len, initials);
+    if (chunk_len == EXT_FILL_ROWS) {
+        u64 num_chunks = 3 * num_columns * (n / chunk_len);
+        u64 chunks_per_block = num_chunks % 8 == 0 ? 8 : 1;
+        k_ext_sum_fill_coalesced<<<(unsigned)(num_chunks / chunks_per_block), 256>>>(
+            columns, num_columns, aux, n, initials, chunks_per_block);
+    } else {
+        k_ext_sum_fill<<<grid(num_columns * (n / chunk_len)), 256>>>(columns, num_columns, aux, n,
+                                                                    chunk_len, initials);
+    }
     CHK(cudaDeviceSynchronize());
 }
 // The other columns, part 1: the compositions of the maps of chunks of rows.

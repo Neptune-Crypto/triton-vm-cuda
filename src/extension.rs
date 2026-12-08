@@ -163,7 +163,10 @@ pub fn extend(aux_trace: &Buf, main_trace: &Buf, challenges: &Buf, n: usize) {
         .collect::<Vec<_>>();
     let device_columns = Buf::from_raw(&columns);
     let sums = Buf::new(3 * columns.len() * num_chunks);
+    // the kernel's batches have 32 rows
+    let batch_sums = Buf::new(3 * columns.len() * n.div_ceil(32));
     // SAFETY: the buffers have the lengths the kernels assume.
+    profiler!(start "terms and chunk sums");
     unsafe {
         ffi::gpu_ext_sums(
             device_columns.as_ptr(),
@@ -174,9 +177,13 @@ pub fn extend(aux_trace: &Buf, main_trace: &Buf, challenges: &Buf, n: usize) {
             instructions.as_ptr(),
             aux_trace.as_ptr(),
             chunk_len as u64,
+            batch_sums.as_ptr(),
             sums.as_ptr(),
         );
     }
+    drop(batch_sums);
+    profiler!(stop "terms and chunk sums");
+    profiler!(start "stitch");
     let mut chunk_sums = vec![xfe!(0); columns.len() * num_chunks];
     sums.download(flat_mut(&mut chunk_sums));
     let mut initials = vec![xfe!(0); columns.len() * num_chunks];
@@ -191,6 +198,8 @@ pub fn extend(aux_trace: &Buf, main_trace: &Buf, challenges: &Buf, n: usize) {
         }
     }
     sums.upload(flat_mut(&mut initials));
+    profiler!(stop "stitch");
+    profiler!(start "fill");
     // SAFETY: the buffers have the lengths the kernel assumes.
     unsafe {
         ffi::gpu_ext_sum_fill(
@@ -203,6 +212,7 @@ pub fn extend(aux_trace: &Buf, main_trace: &Buf, challenges: &Buf, n: usize) {
         );
     }
 
+    profiler!(stop "fill");
     profiler!(stop "log derivatives");
 
     // everything else; first the columns the others depend on
@@ -218,6 +228,7 @@ pub fn extend(aux_trace: &Buf, main_trace: &Buf, challenges: &Buf, n: usize) {
         let margin = 1 << 30;
         let prefixes = (crate::device::free_bytes() > 8 * prefixes_len + margin)
             .then(|| Buf::new(prefixes_len));
+        profiler!(start "prefixes");
         // SAFETY: the buffers have the lengths the kernels assume.
         unsafe {
             match &prefixes {
@@ -246,6 +257,8 @@ pub fn extend(aux_trace: &Buf, main_trace: &Buf, challenges: &Buf, n: usize) {
                 ),
             }
         }
+        profiler!(stop "prefixes");
+        profiler!(start "stitch");
         // per chunk: `a`, then `b`
         let mut chunk_maps = vec![xfe!(0); 2 * columns.len() * num_chunks];
         maps.download(flat_mut(&mut chunk_maps));
@@ -263,6 +276,8 @@ pub fn extend(aux_trace: &Buf, main_trace: &Buf, challenges: &Buf, n: usize) {
         }
         let device_initials = Buf::new(3 * initials.len());
         device_initials.upload(flat_mut(&mut initials));
+        profiler!(stop "stitch");
+        profiler!(start "apply");
         // SAFETY: the buffers have the lengths the kernels assume.
         unsafe {
             match &prefixes {
@@ -288,6 +303,7 @@ pub fn extend(aux_trace: &Buf, main_trace: &Buf, challenges: &Buf, n: usize) {
                 ),
             }
         }
+        profiler!(stop "apply");
     }
     profiler!(stop "running values");
 }

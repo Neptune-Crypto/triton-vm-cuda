@@ -185,6 +185,7 @@ unsafe extern "C" {
         instr: *const u64,
         aux: *mut u64,
         chunk_len: u64,
+        batch_sums: *mut u64,
         sums: *mut u64,
     );
     pub fn gpu_ext_sum_fill(
