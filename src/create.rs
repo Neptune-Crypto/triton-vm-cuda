@@ -1,8 +1,8 @@
 //! Creation of the main table's original tables on the GPU, from the
 //! execution trace. The kernels are in `cuda/tables.cuh`.
 //!
-//! The one thing left to the CPU are the coefficients of the RAM table's
-//! Bézout polynomials.
+//! That includes the coefficients of the RAM table's Bézout polynomials; see
+//! `cuda/bezout.cuh`.
 
 use rayon::prelude::*;
 use strum::EnumCount;
@@ -17,6 +17,7 @@ use triton_vm::air::table_column::ProcessorMainColumn;
 use triton_vm::air::table_column::RamMainColumn;
 use triton_vm::isa::instruction::Instruction;
 use triton_vm::prelude::*;
+use triton_vm::twenty_first::math::traits::PrimitiveRootOfUnity;
 use triton_vm::twenty_first::prelude::Inverse;
 use triton_vm::twenty_first::tip5;
 use triton_vm::twenty_first::tip5::RATE;
@@ -101,11 +102,110 @@ fn hash_padding_row() -> Vec<BFieldElement> {
     row
 }
 
+/// The coefficients of the RAM table's Bézout polynomials, one per group of
+/// rows with equal RAM pointers. `None` if the GPU's method does not apply,
+/// which practically never happens: a RAM pointer would have to be on the
+/// coset the method works on.
+fn bezout_coefficients(
+    ram: &SortedTable,
+    groups: &Buf,
+    rows: usize,
+    num_groups: usize,
+) -> Option<(Buf, Buf)> {
+    if num_groups == 0 {
+        return Some((Buf::from_raw(&[0]), Buf::from_raw(&[0])));
+    }
+    let log_leafs = num_groups.next_power_of_two().ilog2().max(1);
+    let num_leafs = 1_usize << log_leafs;
+    let log_m = log_leafs + 1;
+    let root_of_unity = BFieldElement::primitive_root_of_unity(1 << log_m)?;
+    let twiddles = Buf::powers(root_of_unity, num_leafs);
+    let inverse_twiddles = Buf::powers(root_of_unity.inverse(), num_leafs);
+    let inverse_sizes = (0..=log_m)
+        .map(|log_size| bfe!(1_u64 << log_size).inverse().raw_u64())
+        .collect::<Vec<_>>();
+    // RAM pointers tend to be small numbers. The coset must not contain any
+    // of them, which is the reason for an offset that makes for a coset of
+    // arbitrary-looking elements.
+    let offset = BFieldElement::new(0x9e37_79b9_7f4a_7c15);
+
+    let roots = Buf::new(num_groups);
+    let coefficients_0 = Buf::new(num_groups);
+    let coefficients_1 = Buf::new(num_groups);
+    // SAFETY: all buffers have the lengths the kernels assume.
+    let is_ok = unsafe {
+        let scratch = Buf::new(ffi::gpu_bezout_scratch_len(num_groups as u64) as usize);
+        ffi::gpu_bezout_coefficients(
+            ram.keys.as_ptr(),
+            ram.permutation.as_ptr(),
+            groups.as_ptr(),
+            rows as u64,
+            num_groups as u64,
+            roots.as_ptr(),
+            scratch.as_ptr(),
+            twiddles.as_ptr(),
+            inverse_twiddles.as_ptr(),
+            log_m as i32,
+            inverse_sizes.as_ptr(),
+            offset.raw_u64(),
+            offset.mod_pow(num_leafs as u64).raw_u64(),
+            offset.inverse().raw_u64(),
+            coefficients_0.as_ptr(),
+            coefficients_1.as_ptr(),
+        )
+    };
+    (is_ok != 0).then_some((coefficients_0, coefficients_1))
+}
+
+/// The Bézout coefficients for the given roots, which must be unique and in
+/// ascending order of their canonical values. For tests and benchmarks.
+pub fn bezout_coefficients_for_roots(
+    roots: &[BFieldElement],
+) -> Option<(Vec<BFieldElement>, Vec<BFieldElement>)> {
+    let keys = roots.iter().map(|root| root.value()).collect::<Vec<_>>();
+    let indices = (0..roots.len() as u64).collect::<Vec<_>>();
+    let table = SortedTable {
+        keys: upload_raw(&keys),
+        permutation: upload_raw(&indices),
+    };
+    let groups = upload_raw(&indices);
+    let (coefficients_0, coefficients_1) =
+        bezout_coefficients(&table, &groups, roots.len(), roots.len())?;
+    let mut host_coefficients_0 = vec![bfe!(0); roots.len()];
+    let mut host_coefficients_1 = vec![bfe!(0); roots.len()];
+    coefficients_0.download(&mut host_coefficients_0);
+    coefficients_1.download(&mut host_coefficients_1);
+    Some((host_coefficients_0, host_coefficients_1))
+}
+
+/// Like [`bezout_coefficients`], with Triton VM's method.
+fn bezout_coefficients_on_cpu(aet: &AlgebraicExecutionTrace) -> (Buf, Buf) {
+    let ram_pointer = RamMainColumn::RamPointer.main_index();
+    let mut ram_pointers = aet
+        .ram_trace
+        .column(ram_pointer)
+        .iter()
+        .map(|pointer| pointer.value())
+        .collect::<Vec<_>>();
+    ram_pointers.par_sort_unstable();
+    ram_pointers.dedup();
+    let ram_pointers = ram_pointers
+        .into_par_iter()
+        .map(BFieldElement::new)
+        .collect::<Vec<_>>();
+    let (coefficients_0, coefficients_1) =
+        triton_vm::table::ram::bezout_coefficient_polynomials_coefficients(&ram_pointers);
+    (
+        upload_elements(&coefficients_0),
+        upload_elements(&coefficients_1),
+    )
+}
+
 /// Create the main table's original tables, padding included. The table has
 /// `n` rows, is in column-major order, and holds `table_len` elements: there
 /// is room for more columns.
 ///
-/// The GPU is waited for only once the CPU's part is underway.
+/// The GPU is waited for first.
 pub fn main_table(
     aet: &AlgebraicExecutionTrace,
     n: usize,
@@ -114,25 +214,7 @@ pub fn main_table(
 ) -> Buf {
     let n_u64 = n as u64;
 
-    std::thread::scope(|scope| {
-        // The CPU's part runs alongside everything else.
-        let bezout_coefficients = scope.spawn(|| {
-            let ram_pointer = RamMainColumn::RamPointer.main_index();
-            let mut ram_pointers = aet
-                .ram_trace
-                .column(ram_pointer)
-                .iter()
-                .map(|pointer| pointer.value())
-                .collect::<Vec<_>>();
-            ram_pointers.par_sort_unstable();
-            ram_pointers.dedup();
-            let ram_pointers = ram_pointers
-                .into_par_iter()
-                .map(BFieldElement::new)
-                .collect::<Vec<_>>();
-            triton_vm::table::ram::bezout_coefficient_polynomials_coefficients(&ram_pointers)
-        });
-
+    {
         profiler!(start "wait for GPU");
         wait_for_gpu();
         let table = Buf::new(table_len);
@@ -369,17 +451,23 @@ pub fn main_table(
         profiler!(stop "sorted tables");
 
         profiler!(start "Bézout coefficients");
-        let (coefficients_0, coefficients_1) = bezout_coefficients.join().expect("no panic");
-        assert_eq!(num_ram_groups as usize, coefficients_0.len());
-        assert_eq!(num_ram_groups as usize, coefficients_1.len());
+        let num_ram_groups = num_ram_groups as usize;
+        let coefficients = bezout_coefficients(&ram, &ram_groups, ram_rows, num_ram_groups)
+            .unwrap_or_else(|| {
+                if std::env::var("TVM_CUDA_VERBOSE").is_ok() {
+                    eprintln!("Bézout coefficients: falling back to the CPU");
+                }
+                bezout_coefficients_on_cpu(aet)
+            });
+        let (coefficients_0, coefficients_1) = &coefficients;
         // SAFETY: all buffers have the lengths the kernel assumes.
         unsafe {
             ffi::gpu_tab_ram_bezout(
                 ram_groups.as_ptr(),
                 ram_rows as u64,
-                num_ram_groups,
-                upload_elements(&coefficients_0).as_ptr(),
-                upload_elements(&coefficients_1).as_ptr(),
+                num_ram_groups as u64,
+                coefficients_0.as_ptr(),
+                coefficients_1.as_ptr(),
                 n_u64,
                 out,
             );
@@ -387,5 +475,5 @@ pub fn main_table(
         profiler!(stop "Bézout coefficients");
 
         table
-    })
+    }
 }

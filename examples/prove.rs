@@ -25,6 +25,11 @@ fn main() {
     let compare = args.iter().any(|arg| arg == "--compare");
 
     let program = Program::from_code(&code).unwrap();
+    // The GPU starts while the program runs, unless that is not wanted.
+    if !args.iter().any(|arg| arg == "--cold") {
+        triton_vm_cuda::device::warm_up();
+    }
+    let start = Instant::now();
     let t = Instant::now();
     let (aet, output) = VM::trace_execution(
         program.clone(),
@@ -50,6 +55,7 @@ fn main() {
     };
     let proof = prover.prove(&claim, &aet).unwrap();
     println!("GPU prover: {:?}", t.elapsed());
+    println!("trace execution and GPU prover: {:?}", start.elapsed());
     print!("{}", triton_vm_cuda::profiler::report());
 
     if compare {

@@ -284,6 +284,26 @@ unsafe extern "C" {
         n: u64,
         out: *mut u64,
     );
+    pub fn gpu_bezout_scratch_len(num_groups: u64) -> u64;
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_bezout_coefficients(
+        keys: *const u64,
+        perm: *const u64,
+        groups: *const u64,
+        rows: u64,
+        num_groups: u64,
+        roots: *mut u64,
+        scratch: *mut u64,
+        w: *const u64,
+        w_inverse: *const u64,
+        log_m: i32,
+        inverse_sizes: *const u64,
+        offset: u64,
+        offset_to_len: u64,
+        offset_inverse: u64,
+        out_a: *mut u64,
+        out_b: *mut u64,
+    ) -> i32;
     pub fn gpu_tab_jump_stack(
         trace: *const u64,
         perm: *const u64,

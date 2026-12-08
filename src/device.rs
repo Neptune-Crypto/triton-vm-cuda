@@ -89,7 +89,11 @@ impl Arena {
 /// less if not as much GPU memory is free.
 pub fn prewarm(len: usize) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
+        let start = std::time::Instant::now();
         init();
+        if std::env::var("TVM_CUDA_VERBOSE").is_ok() {
+            eprintln!("GPU initialized after {:?}", start.elapsed());
+        }
         // What is left to kernels' stacks, and to whoever else uses the GPU.
         const MARGIN: usize = 3 << 29;
         let mut arena = ARENA.lock().unwrap();
@@ -114,6 +118,9 @@ pub fn prewarm(len: usize) -> std::thread::JoinHandle<()> {
         }
         // SAFETY: plain allocation; aborts on failure.
         let base = unsafe { ffi::gpu_alloc(8 * len as u64) } as usize;
+        if std::env::var("TVM_CUDA_VERBOSE").is_ok() {
+            eprintln!("GPU memory reserved after {:?}", start.elapsed());
+        }
         *arena = Some(Arena {
             base,
             free: vec![(0, len)],
@@ -139,6 +146,14 @@ pub fn free_bytes() -> usize {
         .map_or(0, |arena| 8 * arena.free_len());
     // SAFETY: no preconditions.
     unsafe { ffi::gpu_free_bytes() as usize + arena_bytes }
+}
+
+/// Starts the GPU in the background, which takes a moment the first time a
+/// process uses it. Whoever needs the GPU waits for that by itself: calling
+/// this is never necessary, but it lets the start overlap with other work,
+/// like executing the program that is to be proven.
+pub fn warm_up() {
+    std::thread::spawn(init);
 }
 
 fn init() {

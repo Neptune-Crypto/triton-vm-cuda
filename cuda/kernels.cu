@@ -766,6 +766,7 @@ __global__ void k_combine_randomized(const u64 *sums_0, const u64 *sums_1, const
 #include "extension.cuh"
 
 #include "tables.cuh"
+#include "bezout.cuh"
 
 // Row `rows[k]` of a column-major table, for all `k`, row-major.
 __global__ void k_gather_rows(const u64 *table, u64 ncols, u64 n, const u64 *rows, u64 num_rows,
@@ -1421,6 +1422,21 @@ void gpu_tab_ram_bezout(const u64 *groups, u64 rows, u64 num_groups, const u64 *
     k_tab_ram_bezout<<<grid(n), 256>>>(groups, rows, num_groups, coefficients_0, coefficients_1, n,
                                        out);
     CHK(cudaDeviceSynchronize());
+}
+// The coefficients of the RAM table's Bézout polynomials, for the unique
+// keys of the sorted RAM table; see bezout.cuh. Returns 0 without a result if
+// the coset with the given offset does not work.
+u64 gpu_bezout_scratch_len(u64 num_groups) { return bezout_scratch_len(num_groups); }
+int gpu_bezout_coefficients(const u64 *keys, const u64 *perm, const u64 *groups, u64 rows,
+                            u64 num_groups, u64 *roots, u64 *scratch, const u64 *w,
+                            const u64 *w_inverse, int log_m, const u64 *inverse_sizes, u64 offset,
+                            u64 offset_to_len, u64 offset_inverse, u64 *out_a, u64 *out_b) {
+    k_bz_unique_keys<<<grid(rows), 256>>>(keys, perm, groups, rows, roots);
+    BezoutTransforms ntt = {w, w_inverse, log_m, inverse_sizes};
+    bool is_ok = bezout_coefficients(roots, num_groups, scratch, ntt, offset, offset_to_len,
+                                     offset_inverse, out_a, out_b);
+    CHK(cudaDeviceSynchronize());
+    return is_ok;
 }
 void gpu_tab_jump_stack(const u64 *trace, const u64 *perm, u64 rows, u64 n, u64 *out) {
     k_tab_jump_stack<<<grid(n), 256>>>(trace, perm, rows, n, out);
