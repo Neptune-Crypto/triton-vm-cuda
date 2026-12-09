@@ -861,7 +861,7 @@ dependencies = [
 [[package]]
 name = "triton-air"
 version = "9.1.0"
-source = "git+https://github.com/TritonVM/triton-vm.git?rev=52634070c738551bed2d5c0f571a4798633d5b1c#52634070c738551bed2d5c0f571a4798633d5b1c"
+source = "git+https://github.com/TritonVM/triton-vm.git?rev=0384334a5e4a7e96fcdd74a1c07c68ca78012599#0384334a5e4a7e96fcdd74a1c07c68ca78012599"
 dependencies = [
  "arbitrary",
  "itertools",
@@ -874,7 +874,7 @@ dependencies = [
 [[package]]
 name = "triton-constraint-builder"
 version = "9.1.0"
-source = "git+https://github.com/TritonVM/triton-vm.git?rev=52634070c738551bed2d5c0f571a4798633d5b1c#52634070c738551bed2d5c0f571a4798633d5b1c"
+source = "git+https://github.com/TritonVM/triton-vm.git?rev=0384334a5e4a7e96fcdd74a1c07c68ca78012599#0384334a5e4a7e96fcdd74a1c07c68ca78012599"
 dependencies = [
  "itertools",
  "prettyplease",
@@ -891,7 +891,7 @@ dependencies = [
 [[package]]
 name = "triton-constraint-circuit"
 version = "9.1.0"
-source = "git+https://github.com/TritonVM/triton-vm.git?rev=52634070c738551bed2d5c0f571a4798633d5b1c#52634070c738551bed2d5c0f571a4798633d5b1c"
+source = "git+https://github.com/TritonVM/triton-vm.git?rev=0384334a5e4a7e96fcdd74a1c07c68ca78012599#0384334a5e4a7e96fcdd74a1c07c68ca78012599"
 dependencies = [
  "arbitrary",
  "itertools",
@@ -905,7 +905,7 @@ dependencies = [
 [[package]]
 name = "triton-isa"
 version = "9.1.0"
-source = "git+https://github.com/TritonVM/triton-vm.git?rev=52634070c738551bed2d5c0f571a4798633d5b1c#52634070c738551bed2d5c0f571a4798633d5b1c"
+source = "git+https://github.com/TritonVM/triton-vm.git?rev=0384334a5e4a7e96fcdd74a1c07c68ca78012599#0384334a5e4a7e96fcdd74a1c07c68ca78012599"
 dependencies = [
  "arbitrary",
  "get-size2",
@@ -923,7 +923,7 @@ dependencies = [
 [[package]]
 name = "triton-vm"
 version = "9.1.0"
-source = "git+https://github.com/TritonVM/triton-vm.git?rev=52634070c738551bed2d5c0f571a4798633d5b1c#52634070c738551bed2d5c0f571a4798633d5b1c"
+source = "git+https://github.com/TritonVM/triton-vm.git?rev=0384334a5e4a7e96fcdd74a1c07c68ca78012599#0384334a5e4a7e96fcdd74a1c07c68ca78012599"
 dependencies = [
  "arbitrary",
  "colored",
