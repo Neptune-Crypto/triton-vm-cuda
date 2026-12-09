@@ -230,6 +230,20 @@ impl Buf {
         Self::new_in_arena(len, false)
     }
 
+    /// Like [`Self::new`], if the arena that buffers are carved out of has
+    /// room for the buffer.
+    pub fn try_new(len: usize) -> Option<Self> {
+        init();
+        let capacity = Arena::round_up(len);
+        let ptr = ARENA.lock().unwrap().as_mut()?.allocate(capacity)?;
+        Some(Self {
+            ptr: ptr as *mut u64,
+            len,
+            capacity,
+            is_in_arena: true,
+        })
+    }
+
     /// Like [`Self::new`], for a buffer that will be freed while buffers
     /// that are allocated after it stay: it is put where it leaves no hole.
     pub fn new_short_lived(len: usize) -> Self {
@@ -1765,50 +1779,68 @@ where
 
         // Evaluating on two cosets at once is faster than on one after the
         // other. It takes two buffers: a coset whose values are kept is
-        // paired with one whose values are not.
+        // paired with one whose values are not; two cosets whose values are
+        // not kept take a second work buffer, if there is room for one.
         let (mut kept, mut others): (Vec<_>, Vec<_>) = (0..num_cosets)
             .partition(|&i| buffers_to_cache.iter().any(|(o, _)| *o == coset_offset(i)));
         let evaluates_on_two_cosets = self.evaluates_on_two_cosets(context);
+        let mut second_work = None;
         while let Some(coset_index) = kept.pop().or_else(|| others.pop()) {
             let offset = coset_offset(coset_index);
+            if self.coset_is_cached(offset) {
+                hash_rows(self.coset(offset, context, work), coset_index);
+                continue;
+            }
             let buffer_to_cache = buffers_to_cache
                 .iter()
                 .position(|(o, _)| *o == offset)
                 .map(|position| buffers_to_cache.swap_remove(position).1);
-            let other_coset_index = match buffer_to_cache {
-                Some(_) if evaluates_on_two_cosets => others
-                    .iter()
-                    .position(|&i| !self.coset_is_cached(coset_offset(i)))
-                    .map(|position| others.swap_remove(position)),
-                _ => None,
-            };
+            let mut partner = evaluates_on_two_cosets
+                .then(|| {
+                    let is_candidate = |&i: &usize| !self.coset_is_cached(coset_offset(i));
+                    let position = others.iter().position(is_candidate)?;
+                    Some(others.swap_remove(position))
+                })
+                .flatten();
 
             profiler!(start "LDE");
-            if let Some(values) = buffer_to_cache {
-                if let Some(other_coset_index) = other_coset_index {
-                    let other_offset = coset_offset(other_coset_index);
-                    let other_values =
-                        work.get_or_insert_with(|| Buf::new(self.coset_len(context)));
-                    self.evaluate_on_two_cosets(
-                        [offset, other_offset],
-                        context,
-                        [&values, other_values],
-                    );
-                } else {
-                    self.evaluate_on_coset(offset, context, &values);
+            let coset_len = self.coset_len(context);
+            if buffer_to_cache.is_none() || partner.is_some() {
+                work.get_or_insert_with(|| Buf::new(coset_len));
+            }
+            if buffer_to_cache.is_none() && partner.is_some() && second_work.is_none() {
+                second_work = Buf::try_new(coset_len);
+                if second_work.is_none() {
+                    // the partner has to wait for its turn
+                    others.extend(partner.take());
                 }
+            }
+            // The first buffer gets this coset's values, the second one the
+            // partner's.
+            let buffers = match &buffer_to_cache {
+                Some(values) => [Some(values), work.as_ref()],
+                None => [work.as_ref(), second_work.as_ref()],
+            };
+            let values = buffers[0].expect("buffer must exist");
+            if let Some(partner) = partner {
+                let partner_values = buffers[1].expect("buffer must exist");
+                self.evaluate_on_two_cosets(
+                    [offset, coset_offset(partner)],
+                    context,
+                    [values, partner_values],
+                );
+                profiler!(stop "LDE");
+                hash_rows(partner_values.as_ptr(), partner);
+            } else {
+                self.evaluate_on_coset(offset, context, values);
+                profiler!(stop "LDE");
+            }
+            hash_rows(values.as_ptr(), coset_index);
+            if let Some(values) = buffer_to_cache {
                 self.cached_cosets.push((offset, values));
             }
-            profiler!(stop "LDE");
-            if let Some(other_coset_index) = other_coset_index {
-                let other_values = work.as_ref().expect("values must exist").as_ptr();
-                hash_rows(other_values, other_coset_index);
-            }
-            profiler!(start "LDE");
-            let values = self.coset(offset, context, work);
-            profiler!(stop "LDE");
-            hash_rows(values, coset_index);
         }
+        drop(second_work);
 
         profiler!(start "Merkle tree");
         tree.build();
