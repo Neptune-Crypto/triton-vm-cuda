@@ -224,6 +224,11 @@ fn init() {
                 mds.as_ptr(),
             )
         };
+        // The root of unity that the transforms' twiddle factors are powers
+        // of, for those orders that the kernels need by themselves.
+        let root = BFieldElement::primitive_root_of_unity(1 << 12).unwrap();
+        // SAFETY: no preconditions.
+        unsafe { ffi::gpu_set_roots(root.raw_u64(), root.inverse().raw_u64()) };
     });
 }
 

@@ -6,6 +6,7 @@
 
 unsafe extern "C" {
     pub fn gpu_init(lut: *const u8, rc: *const u64, mds: *const u32);
+    pub fn gpu_set_roots(root: u64, inverse_root: u64);
     pub fn gpu_alloc(bytes: u64) -> *mut u64;
     pub fn gpu_free(p: *mut u64);
     pub fn gpu_free_bytes() -> u64;

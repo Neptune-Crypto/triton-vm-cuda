@@ -1082,13 +1082,36 @@ __global__ void k_scaled_twiddles(u64 *out, int log_n, const u64 *tw, LayerScale
     out[e] = mont_mul(scales.of_layer[layer], tw[k << (log_n - layer - 1)]);
 }
 
+// The powers of the root of unity of order 2^LOG_ROOTS_ORDER, and of its
+// inverse, below half the order; see `smem_stage`. Set by `gpu_set_roots`.
+static u64 *g_roots = nullptr, *g_inverse_roots = nullptr;
+
+// The roots for a pass over `K` layers that ends with blocks of 2^lm
+// elements, or null if the pass reads all of its twiddle factors from their
+// table: that is cheaper as long as there are few of them.
+static const u64 *factored_twiddle_roots(const u64 *roots, int lm, int K) {
+    const int MIN_LOG_DISTANCE = 10;
+    return lm - K >= MIN_LOG_DISTANCE && K <= 12 ? roots : nullptr;
+}
+
 // R layers of the shared-memory NTT, from local layer `la` on, for one set of
 // 2^R elements, which are 2^la apart in their group. Like `k_ntt_dit_pass`,
 // with shared memory in place of global memory.
+//
+// The twiddle factor of butterfly `pos` of a layer is that of butterfly
+// `pos mod q` times a root of unity of low order, where `q` is how far the
+// group's elements are apart. With `roots`, the stage multiplies the two,
+// once per layer and twiddle factor it needs: it then reads the first `q`
+// factors of a layer only, not all of them, which are as many as a column
+// has elements for a transform's last layers, and take up cache accordingly.
+// `roots[i]` is the `i`-th power of the root of unity of order
+// 2^LOG_ROOTS_ORDER.
+#define LOG_ROOTS_ORDER 12
 template <int R>
 __device__ __forceinline__ void smem_stage(u64 *sm, int task, int la, int K, int log_g, u64 q,
                                            u64 j0, int log_n, int lm, const u64 *tw,
-                                           bool contiguous = false) {
+                                           bool contiguous = false,
+                                           const u64 *roots = nullptr) {
     int g = task & ((1 << log_g) - 1);
     int r = task >> log_g;
     int qs = 1 << la;
@@ -1101,11 +1124,20 @@ __device__ __forceinline__ void smem_stage(u64 *sm, int task, int la, int K, int
         // the twiddles of the layer with blocks of 2^b elements start at
         // index 2^(b-1) - 1
         u64 first_twiddle = (1ull << (lm - K + la + l)) - 1;
-        for (int s = 0; s < (1 << R); s += L) {
-            for (int i = 0; i < half; i++) {
-                u64 pos = (u64)(jl + i * qs) * q + j0 + (contiguous ? 0 : g);
+        u64 low = j0 + (contiguous ? 0 : g);
+        u64 low_twiddle = roots ? tw[first_twiddle + low] : 0;
+        for (int i = 0; i < half; i++) {
+            u64 twiddle;
+            if (roots) {
+                // the root of unity of order 2^(la+l+1), to the `jl + i·qs`
+                int root_index = (jl + i * qs) << (LOG_ROOTS_ORDER - (la + l + 1));
+                twiddle = mont_mul(low_twiddle, roots[root_index]);
+            } else {
+                twiddle = tw[first_twiddle + (u64)(jl + i * qs) * q + low];
+            }
+            for (int s = 0; s < (1 << R); s += L) {
                 u64 u = v[s + i];
-                u64 w = mont_mul(v[s + i + half], tw[first_twiddle + pos]);
+                u64 w = mont_mul(v[s + i + half], twiddle);
                 v[s + i] = fadd(u, w);
                 v[s + i + half] = fsub(u, w);
             }
@@ -1123,7 +1155,7 @@ __device__ __forceinline__ void smem_stage(u64 *sm, int task, int la, int K, int
 // RA and K - RA layers, each of which keeps its elements in registers.
 template <int RA, int RB>
 __global__ void k_ntt_dit_smem(const u64 *src, u64 *data, u64 ncols, int log_n, int lm, int log_g,
-                               const u64 *tw) {
+                               const u64 *tw, const u64 *roots) {
     extern __shared__ u64 sm[];
     const int K = RA + RB;
     const u64 n = 1ull << log_n;
@@ -1149,11 +1181,11 @@ __global__ void k_ntt_dit_smem(const u64 *src, u64 *data, u64 ncols, int log_n, 
     }
     __syncthreads();
     for (int task = threadIdx.x; task < (total >> RA); task += blockDim.x)
-        smem_stage<RA>(sm, task, 0, K, log_g, q, j0, log_n, lm, tw, contiguous);
+        smem_stage<RA>(sm, task, 0, K, log_g, q, j0, log_n, lm, tw, contiguous, roots);
     __syncthreads();
     if (RB > 0) {
         for (int task = threadIdx.x; task < (total >> RB); task += blockDim.x)
-            smem_stage<RB>(sm, task, RA, K, log_g, q, j0, log_n, lm, tw, contiguous);
+            smem_stage<RB>(sm, task, RA, K, log_g, q, j0, log_n, lm, tw, contiguous, roots);
         __syncthreads();
     }
     if (contiguous) {
@@ -1181,7 +1213,7 @@ static void ntt_dit_smem(const u64 *src, u64 *data, u64 ncols, int log_n, int lm
     unsigned threads = tasks >= 256 ? 256 : tasks >= 64 ? 64 : 32;
     u64 blocks = ncols * ((1ull << log_n) >> (RA + RB + log_g));
     k_ntt_dit_smem<RA, RB><<<(unsigned)blocks, threads, (size_t)total * 8, stream>>>(
-        src, data, ncols, log_n, lm, log_g, tw);
+        src, data, ncols, log_n, lm, log_g, tw, factored_twiddle_roots(g_roots, lm, RA + RB));
 }
 
 // The first pass of `k_ntt_dit_smem`, for two cosets at once: the
@@ -1273,7 +1305,8 @@ static void ntt_dit_first_pass_twice(const u64 *src, u64 *data_a, u64 *data_b, u
 // transform, from local layer `la + R - 1` down to `la`.
 template <int R>
 __device__ __forceinline__ void smem_stage_dif(u64 *sm, int task, int la, int K, int log_g, u64 q,
-                                               u64 j0, int lm, const u64 *tw, bool contiguous) {
+                                               u64 j0, int lm, const u64 *tw, bool contiguous,
+                                               const u64 *roots) {
     int g = task & ((1 << log_g) - 1);
     int r = task >> log_g;
     int qs = 1 << la;
@@ -1284,12 +1317,21 @@ __device__ __forceinline__ void smem_stage_dif(u64 *sm, int task, int la, int K,
     for (int l = R - 1; l >= 0; l--) {
         int L = 2 << l, half = L >> 1;
         u64 first_twiddle = (1ull << (lm - K + la + l)) - 1;
-        for (int s = 0; s < (1 << R); s += L) {
-            for (int i = 0; i < half; i++) {
-                u64 pos = (u64)(jl + i * qs) * q + j0 + (contiguous ? 0 : g);
+        u64 low = j0 + (contiguous ? 0 : g);
+        u64 low_twiddle = roots ? tw[first_twiddle + low] : 0;
+        for (int i = 0; i < half; i++) {
+            // see `smem_stage`
+            u64 twiddle;
+            if (roots) {
+                int root_index = (jl + i * qs) << (LOG_ROOTS_ORDER - (la + l + 1));
+                twiddle = mont_mul(low_twiddle, roots[root_index]);
+            } else {
+                twiddle = tw[first_twiddle + (u64)(jl + i * qs) * q + low];
+            }
+            for (int s = 0; s < (1 << R); s += L) {
                 u64 u = v[s + i], w = v[s + i + half];
                 v[s + i] = fadd(u, w);
-                v[s + i + half] = mont_mul(fsub(u, w), tw[first_twiddle + pos]);
+                v[s + i + half] = mont_mul(fsub(u, w), twiddle);
             }
         }
     }
@@ -1301,7 +1343,7 @@ __device__ __forceinline__ void smem_stage_dif(u64 *sm, int task, int la, int K,
 // the given twiddle factors, times `scale` if that is not zero.
 template <int RA, int RB>
 __global__ void k_ntt_dif_smem(u64 *data, u64 ncols, int log_n, int lm, int log_g, const u64 *tw,
-                               u64 scale) {
+                               u64 scale, const u64 *roots) {
     extern __shared__ u64 sm[];
     const int K = RA + RB;
     const u64 n = 1ull << log_n;
@@ -1326,11 +1368,11 @@ __global__ void k_ntt_dif_smem(u64 *data, u64 ncols, int log_n, int lm, int log_
     __syncthreads();
     if (RB > 0) {
         for (int task = threadIdx.x; task < (total >> RB); task += blockDim.x)
-            smem_stage_dif<RB>(sm, task, RA, K, log_g, q, j0, lm, tw, contiguous);
+            smem_stage_dif<RB>(sm, task, RA, K, log_g, q, j0, lm, tw, contiguous, roots);
         __syncthreads();
     }
     for (int task = threadIdx.x; task < (total >> RA); task += blockDim.x)
-        smem_stage_dif<RA>(sm, task, 0, K, log_g, q, j0, lm, tw, contiguous);
+        smem_stage_dif<RA>(sm, task, 0, K, log_g, q, j0, lm, tw, contiguous, roots);
     __syncthreads();
     if (contiguous) {
         for (int e = threadIdx.x; e < total; e += blockDim.x) {
@@ -1359,7 +1401,8 @@ static void ntt_dif_smem(u64 *data, u64 ncols, int log_n, int lm, int log_g, con
     unsigned threads = tasks >= 256 ? 256 : tasks >= 64 ? 64 : 32;
     u64 blocks = ncols * ((1ull << log_n) >> (RA + RB + log_g));
     k_ntt_dif_smem<RA, RB><<<(unsigned)blocks, threads, (size_t)total * 8, stream>>>(
-        data, ncols, log_n, lm, log_g, tw, scale);
+        data, ncols, log_n, lm, log_g, tw, scale,
+        factored_twiddle_roots(g_inverse_roots, lm, RA + RB));
 }
 
 // K layers of the shared-memory transforms: K is split into two stages that
@@ -1587,6 +1630,26 @@ static u64 host_mont_mul(u64 a, u64 b) {
     u64 r = hi - b1;
     u64 c = hi < b1;
     return r - 0xFFFFFFFFull * c;
+}
+// `root` is the root of unity of order 2^LOG_ROOTS_ORDER that the transforms'
+// twiddle factors are powers of, `inverse_root` its inverse.
+void gpu_set_roots(u64 root, u64 inverse_root) {
+    const size_t len = 1u << (LOG_ROOTS_ORDER - 1);
+    u64 host[2][1u << (LOG_ROOTS_ORDER - 1)];
+    const u64 bases[2] = {root, inverse_root};
+    for (int k = 0; k < 2; k++) {
+        u64 power = 0xFFFFFFFFull; // one, in Montgomery form
+        for (size_t i = 0; i < len; i++) {
+            host[k][i] = power;
+            power = host_mont_mul(power, bases[k]);
+        }
+    }
+    if (!g_roots) {
+        CHK(cudaMalloc(&g_roots, len * 8));
+        CHK(cudaMalloc(&g_inverse_roots, len * 8));
+    }
+    CHK(cudaMemcpy(g_roots, host[0], len * 8, cudaMemcpyHostToDevice));
+    CHK(cudaMemcpy(g_inverse_roots, host[1], len * 8, cudaMemcpyHostToDevice));
 }
 void gpu_scaled_twiddles(u64 *out, int log_n, const u64 *tw, u64 offset) {
     if (log_n == 0) return;
