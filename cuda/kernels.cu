@@ -641,10 +641,15 @@ __device__ __forceinline__ void stm(u64 *m, u32 d, X v) {
 // is constant on the coset; `omega_inv` is the inverse of the generator.
 // The value of row `r` goes to slot `r * out_stride + out_offset` of three
 // columns of `n * out_stride` base field elements.
+//
+// The part of the value that is due to the consistency and transition
+// constraints also goes to row `r` of the three columns `out_inner`, unless
+// that is null.
 __global__ void k_air_tape(const u64 *main, const u64 *aux, u64 n, u64 unit_distance,
                            const u64 *chal, const u64 *wt, const u64 *tape, u32 tape_len,
                            const u64 *consts, u64 coset_offset, const u64 *tw, u64 cons_zinv,
-                           u64 omega_inv, u64 *out, u64 out_stride, u64 out_offset) {
+                           u64 omega_inv, u64 *out, u64 out_stride, u64 out_offset,
+                           u64 *out_inner) {
     u64 r = (u64)blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= n) return;
     u64 rn = r + unit_distance;
@@ -663,7 +668,8 @@ __global__ void k_air_tape(const u64 *main, const u64 *aux, u64 n, u64 unit_dist
 
     u64 m[AIR_TAPE_NUM_WORDS];
     X last = X::zero(), before_last = X::zero();
-    X quotient = X::zero();
+    // the sections' sums: of the first and the last, and of the two between
+    X edge = X::zero(), inner = X::zero();
     X acc = X::zero();
     u32 pc = 0;
     while (pc < tape_len) {
@@ -672,15 +678,25 @@ __global__ void k_air_tape(const u64 *main, const u64 *aux, u64 n, u64 unit_dist
         TAPE_COMMON_OPS
         case 19: TAPE_RUN(acc = acc + ldw(wt, b) * B{TAPE_BA})
         case 20: TAPE_RUN(acc = acc + ldw(wt, b) * TAPE_XA)
-        case 21: TAPE_RUN(quotient = quotient + acc * B{zinv[a]}; acc = X::zero())
+        case 21:
+            TAPE_RUN(X term = acc * B{zinv[a]};
+                     if (a == 1 || a == 2) inner = inner + term;
+                     else edge = edge + term;
+                     acc = X::zero())
         default: break;
         }
     }
+    X quotient = edge + inner;
     u64 slot = r * out_stride + out_offset;
     u64 out_len = n * out_stride;
     out[slot] = quotient.c0;
     out[out_len + slot] = quotient.c1;
     out[2 * out_len + slot] = quotient.c2;
+    if (out_inner) {
+        out_inner[r] = inner.c0;
+        out_inner[n + r] = inner.c1;
+        out_inner[2 * n + r] = inner.c2;
+    }
 }
 
 // Fills columns that are derived from other columns of the same row, or of
@@ -877,13 +893,23 @@ __global__ void k_sum_chunks(const u64 *partials, u64 ncols, u64 num_chunks, int
     out[i] = acc;
 }
 
-// dst[k][i] += src[k][i] for three columns: `src` has `len` rows, `dst` has
-// `dst_len`.
-__global__ void k_add_columns(u64 *dst, u64 dst_len, const u64 *src, u64 len) {
+// dst[k][i * stride + offset] += src[k][i] for three columns: `src` has `len`
+// rows, `dst` has `dst_len`.
+__global__ void k_add_columns(u64 *dst, u64 dst_len, const u64 *src, u64 len, u64 stride,
+                              u64 offset) {
     u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= 3 * len) return;
     u64 k = t / len, i = t % len;
-    dst[k * dst_len + i] = fadd(dst[k * dst_len + i], src[t]);
+    u64 *d = dst + k * dst_len + i * stride + offset;
+    *d = fadd(*d, src[t]);
+}
+
+// dst[i] = factor · src[i], plus what `dst[i]` was unless `overwrites`
+__global__ void k_add_scaled(u64 *dst, const u64 *src, u64 count, u64 factor, int overwrites) {
+    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= count) return;
+    u64 product = mont_mul(src[t], factor);
+    dst[t] = overwrites ? product : fadd(dst[t], product);
 }
 
 // The linear combination of the trace-randomized columns of two tables, as a
@@ -1678,10 +1704,10 @@ void gpu_xpowers_bitrev(u64 *out, int log_n, const u64 *z) {
 void gpu_air_tape(const u64 *main, const u64 *aux, u64 n, u64 unit_distance, const u64 *chal,
                   const u64 *wt, const u64 *tape, u32 tape_len, const u64 *consts,
                   u64 coset_offset, const u64 *tw, u64 cons_zinv, u64 omega_inv, u64 *out,
-                  u64 out_stride, u64 out_offset) {
+                  u64 out_stride, u64 out_offset, u64 *out_inner) {
     k_air_tape<<<grid(n), 256>>>(main, aux, n, unit_distance, chal, wt, tape, tape_len, consts,
                                  coset_offset, tw, cons_zinv, omega_inv, out, out_stride,
-                                 out_offset);
+                                 out_offset, out_inner);
     CHK(cudaGetLastError());
     CHK(cudaDeviceSynchronize());
 }
@@ -1809,9 +1835,13 @@ void gpu_ext_affine_fill(const u64 *columns, u64 num_columns, const u64 *main, u
     CHK(cudaGetLastError());
     CHK(cudaDeviceSynchronize());
 }
-void gpu_add_columns(u64 *dst, u64 dst_len, const u64 *src, u64 len) {
+void gpu_add_columns(u64 *dst, u64 dst_len, const u64 *src, u64 len, u64 stride, u64 offset) {
     if (len == 0) return;
-    k_add_columns<<<grid(3 * len), 256>>>(dst, dst_len, src, len);
+    k_add_columns<<<grid(3 * len), 256>>>(dst, dst_len, src, len, stride, offset);
+    CHK(cudaDeviceSynchronize());
+}
+void gpu_add_scaled(u64 *dst, const u64 *src, u64 count, u64 factor, int overwrites) {
+    k_add_scaled<<<grid(count), 256>>>(dst, src, count, factor, overwrites);
     CHK(cudaDeviceSynchronize());
 }
 void gpu_combine_randomized(const u64 *sums_0, const u64 *sums_1, const u64 *rand_0,

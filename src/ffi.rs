@@ -134,6 +134,7 @@ unsafe extern "C" {
         out: *mut u64,
         out_stride: u64,
         out_offset: u64,
+        out_inner: *mut u64,
     );
     #[allow(clippy::too_many_arguments)]
     pub fn gpu_fill_tape(
@@ -236,7 +237,15 @@ unsafe extern "C" {
         chunk_len: u64,
         initials: *const u64,
     );
-    pub fn gpu_add_columns(dst: *mut u64, dst_len: u64, src: *const u64, len: u64);
+    pub fn gpu_add_columns(
+        dst: *mut u64,
+        dst_len: u64,
+        src: *const u64,
+        len: u64,
+        stride: u64,
+        offset: u64,
+    );
+    pub fn gpu_add_scaled(dst: *mut u64, src: *const u64, count: u64, factor: u64, overwrites: i32);
     pub fn gpu_combine_randomized(
         sums_0: *const u64,
         sums_1: *const u64,

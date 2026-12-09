@@ -18,14 +18,20 @@ mod extension;
 mod tape;
 
 /// The tape that computes, for one row, the inner products of the four
-/// constraint sections with their weights.
-fn air_tape(constraints: &Constraints) -> tape::Tape {
+/// constraint sections with their weights. Sections that are not included
+/// contribute nothing.
+fn air_tape_of(constraints: &Constraints, includes: [bool; 4]) -> tape::Tape {
     fn section<II: InputIndicator + tape::TapeInput>(
         builder: &mut tape::TapeBuilder,
         constraints: &[ConstraintCircuit<II>],
         index: usize,
         first_weight: &mut usize,
+        is_included: bool,
     ) {
+        if !is_included {
+            *first_weight += constraints.len();
+            return;
+        }
         // Same order as the Rust backend: constraints that evaluate to base
         // field elements come first.
         let (main_constraints, aux_constraints): (Vec<_>, Vec<_>) = constraints
@@ -41,10 +47,35 @@ fn air_tape(constraints: &Constraints) -> tape::Tape {
 
     let mut builder = tape::TapeBuilder::default();
     let mut first_weight = 0;
-    section(&mut builder, &constraints.init(), 0, &mut first_weight);
-    section(&mut builder, &constraints.cons(), 1, &mut first_weight);
-    section(&mut builder, &constraints.tran(), 2, &mut first_weight);
-    section(&mut builder, &constraints.term(), 3, &mut first_weight);
+    let [init, cons, tran, term] = includes;
+    section(
+        &mut builder,
+        &constraints.init(),
+        0,
+        &mut first_weight,
+        init,
+    );
+    section(
+        &mut builder,
+        &constraints.cons(),
+        1,
+        &mut first_weight,
+        cons,
+    );
+    section(
+        &mut builder,
+        &constraints.tran(),
+        2,
+        &mut first_weight,
+        tran,
+    );
+    section(
+        &mut builder,
+        &constraints.term(),
+        3,
+        &mut first_weight,
+        term,
+    );
     // Reordering the operations for longer runs of the same opcode is
     // possible, see `TapeBuilder::schedule`, but does not pay off: values
     // then live longer, and the machine's memory traffic outweighs the
@@ -119,7 +150,22 @@ fn main() {
     ];
     let constraints = constraints.combine_with_substitution_induced_constraints(substitutions);
 
-    let air_tape = air_tape(&constraints);
+    let air_tape = air_tape_of(&constraints, [true; 4]);
+    // The constraints that hold in the first or the last row only, and the
+    // highest degree of the others; see `quotient::LastCoset`.
+    let air_edge_tape = air_tape_of(&constraints, [true, false, false, true]);
+    let inner_degree = constraints
+        .cons()
+        .iter()
+        .map(|constraint| constraint.degree())
+        .chain(
+            constraints
+                .tran()
+                .iter()
+                .map(|constraint| constraint.degree()),
+        )
+        .max()
+        .unwrap();
     println!(
         "cargo::warning=AIR tape: {} operations in {} runs, {} constants, {} words of memory",
         air_tape.num_ops,
@@ -134,9 +180,17 @@ fn main() {
     let tapes = format!(
         "pub const AIR_NUM_CONSTRAINTS: usize = {num_constraints};\n\
          pub const AIR_TAPE: &[u64] = &{:?};\npub const AIR_TAPE_CONSTANTS: &[u64] = &{:?};\n\
-         pub const AIR_TAPE_NUM_WORDS: usize = {};\n",
-        air_tape.ops, air_tape.constants, air_tape.num_words,
+         pub const AIR_TAPE_NUM_WORDS: usize = {};\n\
+         pub const AIR_EDGE_TAPE: &[u64] = &{:?};\n\
+         pub const AIR_EDGE_TAPE_CONSTANTS: &[u64] = &{:?};\n\
+         pub const AIR_INNER_DEGREE: usize = {inner_degree};\n",
+        air_tape.ops,
+        air_tape.constants,
+        air_tape.num_words,
+        air_edge_tape.ops,
+        air_edge_tape.constants,
     );
+    assert!(air_edge_tape.num_words <= air_tape.num_words);
     let mut tapes = tapes;
     tapes += &format!(
         "/// See `instruction_table` in build_extension.rs.\n\

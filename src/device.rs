@@ -1496,6 +1496,8 @@ where
                     n as u64,
                     run_sums.as_ptr(),
                     *len as u64,
+                    1,
+                    0,
                 );
             }
         }

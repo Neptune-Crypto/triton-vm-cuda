@@ -386,6 +386,7 @@ impl GpuProver {
             &challenges,
             &quotient_combination_weights,
             quotient_segment_randomizer.coefficients(),
+            self.parameters.num_trace_randomizers,
         );
         profiler!(stop "quotient calculation");
 
