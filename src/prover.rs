@@ -389,12 +389,6 @@ impl GpuProver {
         );
         profiler!(stop "quotient calculation");
 
-        // The auxiliary table's work buffer is only needed again for opening
-        // rows. If memory is short, so are the main table's cached cosets.
-        work_aux = None;
-        if memory_is_short || keeps_aux_cosets {
-            work_main = None;
-        }
         let fri_domain_codeword_bytes = domains.fri.len() * size_of::<XFieldElement>();
         let merkle_tree_bytes = 2 * domains.fri.len() * size_of::<Digest>();
         let tail_bytes = 8 * fri_domain_codeword_bytes + 3 * merkle_tree_bytes + (1 << 28);

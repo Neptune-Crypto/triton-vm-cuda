@@ -149,6 +149,10 @@ pub fn quotient_segments(
         }
     }
     drop((second_work_main, second_work_aux));
+    // The quotient's segments need room, and no table's values on a coset
+    // are needed again soon.
+    *work_main = None;
+    *work_aux = None;
     profiler!(stop "calculate quotients");
 
     profiler!(start "overflow domain");
