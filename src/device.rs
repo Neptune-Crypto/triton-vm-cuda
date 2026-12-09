@@ -168,20 +168,26 @@ pub fn release_arena() {
 }
 
 /// The number of bytes of GPU memory that are free.
+///
+/// The margin that the arena leaves counts as free whether or not it still
+/// is: the GPU's runtime takes some of it on first use and keeps that, which
+/// must not make a later proof plan differently than the first.
 pub fn free_bytes() -> usize {
     init();
     let arena_bytes = ARENA
         .lock()
         .unwrap()
         .as_ref()
-        .map_or(0, |arena| 8 * arena.free_len());
+        .map(|arena| 8 * arena.free_len());
     // SAFETY: no preconditions.
     let other_bytes = unsafe { ffi::gpu_free_bytes() as usize };
-    let other_bytes = match memory_limit() {
-        Some(_) => other_bytes.min(ARENA_MARGIN),
-        None => other_bytes,
+    let other_bytes = match (arena_bytes, memory_limit()) {
+        (Some(_), Some(_)) => ARENA_MARGIN,
+        (Some(_), None) => other_bytes.max(ARENA_MARGIN),
+        (None, Some(_)) => other_bytes.min(ARENA_MARGIN),
+        (None, None) => other_bytes,
     };
-    other_bytes + arena_bytes
+    other_bytes + arena_bytes.unwrap_or(0)
 }
 
 /// What is left to kernels' stacks, and to whoever else uses the GPU, when

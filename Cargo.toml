@@ -12,6 +12,8 @@ rayon = "1"
 strum = "0.27"
 rand = "0.10"
 itertools = "0.14"
+serde = { version = "1", features = ["derive"] }
+bincode = "1.3"
 
 [build-dependencies]
 air = { package = "triton-air", path = "../triton-vm/triton-air" }
