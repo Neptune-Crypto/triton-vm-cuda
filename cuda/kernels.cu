@@ -1895,23 +1895,27 @@ void gpu_weighted_sum_columns(const u64 *coefs, u64 ncols, u64 n, const u64 *wts
 // out[c * num_points + p] is the value of column `c` in point `p`; `scratch`
 // holds ncols · num_groups · 128 · num_points words, where `num_groups` is
 // what `gpu_sparse_eval_groups` says. See `k_sparse_eval`.
-static u64 sparse_tiles_per_group(int log_n) {
+//
+// A block of the kernel works through a group of tiles. With few columns,
+// the groups are short: there must be enough blocks to keep the GPU busy.
+static u64 sparse_tiles_per_group(int log_n, u64 ncols) {
     u64 num_tiles = (1ull << (log_n - 5)) / SPARSE_TILE_BLOCKS;
-    return num_tiles > 64 ? 64 : num_tiles > 0 ? num_tiles : 1;
+    u64 max_tiles_per_group = ncols >= 64 ? 64 : 4;
+    return num_tiles > max_tiles_per_group ? max_tiles_per_group : num_tiles > 0 ? num_tiles : 1;
 }
-u64 gpu_sparse_eval_groups(int log_n) {
+u64 gpu_sparse_eval_groups(int log_n, u64 ncols) {
     u64 num_tiles = (1ull << (log_n - 5)) / SPARSE_TILE_BLOCKS;
-    u64 num_groups = num_tiles / sparse_tiles_per_group(log_n);
+    u64 num_groups = num_tiles / sparse_tiles_per_group(log_n, ncols);
     return num_groups > 0 ? num_groups : 1;
 }
 void gpu_sparse_eval(const u64 *coefs, u64 ncols, int log_n, int num_cosets,
                      const u64 *twiddles, const u64 *weights, const u32 *residues,
                      const u32 *starts, int num_points, u64 *scratch, u64 *out) {
     if (num_points > SPARSE_MAX_POINTS || log_n < 5) abort();
-    u64 num_groups = gpu_sparse_eval_groups(log_n);
+    u64 num_groups = gpu_sparse_eval_groups(log_n, ncols);
     k_sparse_eval<<<(unsigned)(ncols * num_groups), SPARSE_TILE_BLOCKS>>>(
         coefs, ncols, log_n, num_cosets, twiddles, weights, residues, starts, num_points,
-        sparse_tiles_per_group(log_n), num_groups, scratch);
+        sparse_tiles_per_group(log_n, ncols), num_groups, scratch);
     CHK(cudaGetLastError());
     k_sum_chunks<<<grid(ncols * num_points), 256>>>(scratch, ncols,
                                                     num_groups * SPARSE_TILE_BLOCKS, num_points,
