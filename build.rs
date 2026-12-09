@@ -347,12 +347,15 @@ fn main() {
     command.args(["-c", "cuda/kernels.cu", "-o", &kernels_object]);
     run(command);
 
-    let mut command = nvcc();
-    command.args(["-shared", &kernels_object, "-o"]);
-    command.arg(format!("{out_dir}/libtvmcuda.so"));
-    run(command);
+    // A static library, so that the binaries are whole wherever they go.
+    let mut command = Command::new("ar");
+    command.args(["rcs", &format!("{out_dir}/libtvmcuda.a"), &kernels_object]);
+    let status = command.status().expect("ar must be runnable");
+    assert!(status.success(), "ar failed");
 
     println!("cargo::rustc-link-search=native={out_dir}");
-    println!("cargo::rustc-link-lib=dylib=tvmcuda");
-    println!("cargo::rustc-link-arg=-Wl,-rpath,{out_dir}");
+    println!("cargo::rustc-link-search=native={cuda_home}/lib64");
+    println!("cargo::rustc-link-lib=static=tvmcuda");
+    println!("cargo::rustc-link-lib=static=cudart_static");
+    println!("cargo::rustc-link-lib=dylib=stdc++");
 }
