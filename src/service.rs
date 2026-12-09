@@ -72,8 +72,7 @@ pub struct Proven {
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Failure {
     /// The execution has the given padded height, as a binary logarithm,
-    /// which the request does not want a proof for, or which the GPU cannot
-    /// handle; see [`max_log2_padded_height`].
+    /// which the request does not want a proof for.
     PaddedHeight(u8),
 
     /// The error of running the program or of proving, as text.
@@ -90,19 +89,6 @@ impl std::fmt::Display for Failure {
 }
 
 pub type Response = Result<Proven, Failure>;
-
-/// The largest padded height the GPU prover takes on, as a binary logarithm.
-///
-/// A GPU with 48 GB of memory can prove executions of padded height 2^22;
-/// half the height takes about half the memory. `TVM_CUDA_MAX_LOG2_PADDED_HEIGHT`
-/// overrides the default, for GPUs with less memory, or more.
-pub fn max_log2_padded_height() -> u8 {
-    const DEFAULT: u8 = 22;
-    std::env::var("TVM_CUDA_MAX_LOG2_PADDED_HEIGHT")
-        .ok()
-        .and_then(|max| max.parse().ok())
-        .unwrap_or(DEFAULT)
-}
 
 /// Where the prover listens unless told otherwise: in the user's runtime
 /// directory, which only that user can access, or else in the directory for
@@ -206,7 +192,7 @@ pub fn run_and_prove(request: Request) -> Response {
         .unwrap_or(0)
         & 1
         == 1;
-    if !is_wanted || log2_padded_height > max_log2_padded_height() {
+    if !is_wanted {
         return Err(Failure::PaddedHeight(log2_padded_height));
     }
 

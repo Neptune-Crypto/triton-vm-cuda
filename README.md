@@ -42,6 +42,7 @@ GPU's memory. The [prover that stays](#the-prover-that-stays) avoids both.
 ```sh
 cargo build --release
 cargo test --release
+cargo install --locked --path .     # the two provers, into ~/.cargo/bin
 ```
 
 The build script generates the constraint evaluation from Triton VM's constraint circuits and
@@ -119,10 +120,11 @@ neptune-core --triton-vm-env-vars='17:NEPTUNE_PROVER_PROXY=triton-vm-cuda-neptun
 
 The program must be found by the shell, or be named by its path. `neptune-prover` offers every
 job to the proxy, which proves it if the execution has one of those padded heights and
-declines it otherwise; whatever is declined, or fails, `neptune-prover` proves itself, on the
-CPU. This takes a neptune-core whose `neptune-prover` knows proxies by padded height. With any
-neptune-core that knows `NEPTUNE_PROVER_PROXY`, the variable can be set for `neptune-prover` as
-a whole, in which case all jobs go to the GPU, and those that do not fit fail.
+declines it otherwise. Name it only for padded heights that fit the GPU's memory. Whatever is
+declined, or fails, `neptune-prover` proves itself, on the CPU. This takes a neptune-core whose
+`neptune-prover` knows proxies by padded height. With any neptune-core that knows
+`NEPTUNE_PROVER_PROXY`, the variable can be set for `neptune-prover` as a whole, in which case
+all jobs go to the GPU, and those that do not fit fail.
 
 If the prover that stays is running, the proxy leaves the work to it.
 
@@ -132,7 +134,6 @@ If the prover that stays is running, the proxy leaves the work to it.
 |----------|--------|
 | `CUDA_HOME` | Where the CUDA toolkit is, at build time. |
 | `TVM_TIP5_CUDA` | A file with another implementation of Tip5, at build time; see below. |
-| `TVM_CUDA_MAX_LOG2_PADDED_HEIGHT` | The largest padded height that the prover that stays and the prover for neptune-core take on, as a binary logarithm. The default is 22; for a card with 24 GB or 32 GB, 21 is right. |
 | `TVM_CUDA_MEMORY_LIMIT_GIB` | Plan as if the GPU had only this much free memory. For trying out how the prover fares on smaller cards. |
 | `TVM_CUDA_VERBOSE` | Report decisions about memory, and, for the prover that stays, every proof with its profile. |
 | `TVM_CUDA_TRACE_ARENA` | Report large allocations. |

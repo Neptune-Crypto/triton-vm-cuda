@@ -17,9 +17,8 @@
 //! the execution's padded height is one of those, and declines otherwise:
 //! `neptune-prover` proves what is declined, as it does if anything goes
 //! wrong here. If no padded height has the variable, which means that it is
-//! set for `neptune-prover` as a whole, all jobs are taken. In either case,
-//! the GPU's memory sets a limit, see
-//! [`max_log2_padded_height`](triton_vm_cuda::service::max_log2_padded_height).
+//! set for `neptune-prover` as a whole, all jobs are taken. Name this program
+//! only for padded heights that fit the GPU's memory.
 //!
 //! Exit status: 0 with a proof; 200 plus the binary logarithm of the padded
 //! height if that exceeds the job's limit, as `neptune-prover` does; 3 if
@@ -78,8 +77,7 @@ impl Job {
     fn is_for_gpu(&self, log2_padded_height: u8) -> bool {
         let names_proxy_for_some_height =
             self.env_vars.keys().any(|&log2| self.names_proxy_for(log2));
-        let is_wanted = !names_proxy_for_some_height || self.names_proxy_for(log2_padded_height);
-        is_wanted && log2_padded_height <= service::max_log2_padded_height()
+        !names_proxy_for_some_height || self.names_proxy_for(log2_padded_height)
     }
 
     /// What to ask the GPU prover for.
