@@ -107,6 +107,31 @@ pub fn main_table_operands(op: u64) -> Vec<(u32, u64)> {
         .collect()
 }
 
+/// The columns of the main table and of the auxiliary table that the
+/// encoded operations read, in ascending order.
+pub fn table_columns(ops: &[u64]) -> [Vec<usize>; 2] {
+    let mut columns = [vec![], vec![]];
+    for &op in ops {
+        let code = (op & 0xFF) as u8;
+        let a_is_operand = code > LD_CONST_X && code != END_SECTION;
+        let b_is_operand = code > LD_CONST_X && code < ACC_B;
+        for (shift, is_operand) in [(32, a_is_operand), (48, b_is_operand)] {
+            let address = ((op >> shift) & 0xFFFF) as usize;
+            let kind_bits = CONSTANT_OPERAND | CHALLENGE_OPERAND | TABLE_OPERAND;
+            if is_operand && address & kind_bits == TABLE_OPERAND {
+                let is_aux = address & (usize::from(LD_AUX_CUR) << TABLE_OPERAND_KIND_SHIFT) != 0;
+                let column = address & TABLE_OPERAND_COLUMN_MASK as usize;
+                columns[usize::from(is_aux)].push(column);
+            }
+        }
+    }
+    for columns in &mut columns {
+        columns.sort_unstable();
+        columns.dedup();
+    }
+    columns
+}
+
 #[derive(Debug, Copy, Clone)]
 enum Arg {
     None,

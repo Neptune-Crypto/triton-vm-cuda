@@ -21,6 +21,7 @@ use crate::profiler;
 use crate::tail::DevicePolys;
 use crate::tapes::AIR_MAX_DEGREE;
 use crate::tapes::AIR_NUM_CONSTRAINTS;
+use crate::tapes::AIR_TAPE_COLUMNS;
 use crate::tapes::AIR_TAPES;
 
 /// The offsets of the cosets of the trace domain that make up the quotient
@@ -123,8 +124,14 @@ pub fn quotient_segments(
             let aux = gpu_aux_table.two_cosets(offsets, context, work_aux, &mut second_work_aux);
             vec![(main[0], aux[0]), (main[1], aux[1])]
         } else {
-            let main = gpu_main_table.coset(offsets[0], context, work_main);
-            let aux = gpu_aux_table.coset(offsets[0], context, work_aux);
+            // only the columns that the coset's tape reads
+            let [main_columns, aux_columns] = match &derivation {
+                Some(_) => AIR_TAPE_COLUMNS[coset_index],
+                None => AIR_TAPE_COLUMNS[0],
+            };
+            let offset = offsets[0];
+            let main = gpu_main_table.coset_of_columns(offset, context, work_main, main_columns);
+            let aux = gpu_aux_table.coset_of_columns(offset, context, work_aux, aux_columns);
             vec![(main, aux)]
         };
         profiler!(stop "poly evaluate");

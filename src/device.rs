@@ -1108,6 +1108,19 @@ where
         context: &Context,
         work: &mut Option<Buf>,
     ) -> *const u64 {
+        self.coset_of_columns(offset, context, work, &[(0, self.num_base_columns)])
+    }
+
+    /// Like [`Self::coset`], with only the given runs of base field columns
+    /// guaranteed to hold the columns' values: a run is its first column and
+    /// its end.
+    pub fn coset_of_columns(
+        &self,
+        offset: BFieldElement,
+        context: &Context,
+        work: &mut Option<Buf>,
+        runs: &[(usize, usize)],
+    ) -> *const u64 {
         if let Some((_, values)) = self
             .cached_cosets
             .iter()
@@ -1116,7 +1129,7 @@ where
             return values.as_ptr();
         }
         let work = work.get_or_insert_with(|| Buf::new(self.coset_len(context)));
-        self.evaluate_on_coset(offset, context, work);
+        self.evaluate_columns_on_coset(offset, context, work, runs);
         work.as_ptr()
     }
 
@@ -1351,8 +1364,21 @@ where
     /// The values of all columns on the coset of the trace domain with the
     /// given offset, in natural order, column-major.
     pub fn evaluate_on_coset(&self, offset: BFieldElement, context: &Context, work: &Buf) {
+        self.evaluate_columns_on_coset(offset, context, work, &[(0, self.num_base_columns)]);
+    }
+
+    /// Like [`Self::evaluate_on_coset`], for the given runs of base field
+    /// columns only; see [`Self::coset_of_columns`].
+    fn evaluate_columns_on_coset(
+        &self,
+        offset: BFieldElement,
+        context: &Context,
+        work: &Buf,
+        runs: &[(usize, usize)],
+    ) {
         let n = context.n();
         assert!(work.len() >= self.num_base_columns * n);
+        assert!(runs.iter().all(|&(_, end)| end <= self.num_base_columns));
         let scaling = CosetScaling::new(offset, context.log_n, &context.twiddles);
         // The trace zerofier, `X^n - 1`, is constant on the coset.
         let zerofier = offset.mod_pow_u64(n as u64) - bfe!(1);
@@ -1360,18 +1386,20 @@ where
         // interpolant plus `zerofier` times the randomizer. The randomizers
         // are added to the interpolants for the duration of the evaluation.
         self.add_randomizers(zerofier, context);
-        // SAFETY: the buffers have the lengths the kernel assumes.
-        unsafe {
-            ffi::gpu_ntt_dit(
-                self.coefficients.as_ptr(),
-                work.as_ptr(),
-                self.num_base_columns as u64,
-                context.log_n as i32,
-                scaling.twiddles(&context.twiddles),
-                scaling.lo(),
-                scaling.hi(),
-                ntt_radix(),
-            );
+        for &(start, end) in runs {
+            // SAFETY: the buffers have the lengths the kernel assumes.
+            unsafe {
+                ffi::gpu_ntt_dit(
+                    self.coefficients.as_ptr().add(start * n),
+                    work.as_ptr().add(start * n),
+                    (end - start) as u64,
+                    context.log_n as i32,
+                    scaling.twiddles(&context.twiddles),
+                    scaling.lo(),
+                    scaling.hi(),
+                    ntt_radix(),
+                );
+            }
         }
         self.add_randomizers(-zerofier, context);
     }

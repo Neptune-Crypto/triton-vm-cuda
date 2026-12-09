@@ -165,6 +165,37 @@ fn main() {
             tape.num_words,
         );
     }
+    // The runs of neighboring base field columns of the main table and of
+    // the auxiliary table that each tape reads.
+    let air_tape_columns = air_tapes
+        .iter()
+        .map(|tape| {
+            let [main, aux] = tape::table_columns(&tape.ops);
+            let aux = aux.iter().flat_map(|&column| 3 * column..3 * column + 3);
+            [main.clone(), aux.collect()].map(|columns| {
+                let mut runs: Vec<(usize, usize)> = vec![];
+                for column in columns {
+                    match runs.last_mut() {
+                        Some((_, end)) if *end == column => *end += 1,
+                        _ => runs.push((column, column + 1)),
+                    }
+                }
+                runs
+            })
+        })
+        .collect::<Vec<_>>();
+    for (min_class, [main, aux]) in air_tape_columns.iter().enumerate() {
+        let len =
+            |runs: &[(usize, usize)]| runs.iter().map(|(start, end)| end - start).sum::<usize>();
+        println!(
+            "cargo::warning=AIR tape for classes from {min_class} reads {} main columns in {} runs, \
+             {} auxiliary base columns in {} runs",
+            len(main),
+            main.len(),
+            len(aux),
+            aux.len(),
+        );
+    }
     let air_tape_num_words = air_tapes.iter().map(|tape| tape.num_words).max().unwrap();
     let max_degree = (constraints
         .init()
@@ -201,7 +232,10 @@ fn main() {
          /// Per coset of the trace domain in the quotient domain: the tape for\n\
          /// the constraints that are evaluated there, and its constants.\n\
          pub const AIR_TAPES: [(&[u64], &[u64]); {NUM_COSET_CLASSES}] = [{}];\n\
-         pub const AIR_TAPE_NUM_WORDS: usize = {air_tape_num_words};\n",
+         pub const AIR_TAPE_NUM_WORDS: usize = {air_tape_num_words};\n\
+         /// Per tape: the runs of neighboring base field columns it reads, of\n\
+         /// the main table and of the auxiliary table, as first column and end.\n\
+         pub const AIR_TAPE_COLUMNS: [[&[(usize, usize)]; 2]; {NUM_COSET_CLASSES}] = [{}];\n",
         air_tapes
             .iter()
             .map(|tape| {
@@ -213,6 +247,11 @@ fn main() {
                 };
                 format!("(&{:?}, &{constants:?})", tape.ops)
             })
+            .collect::<Vec<_>>()
+            .join(", "),
+        air_tape_columns
+            .iter()
+            .map(|[main, aux]| format!("[&{main:?}, &{aux:?}]"))
             .collect::<Vec<_>>()
             .join(", "),
     );
