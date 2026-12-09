@@ -96,7 +96,59 @@ impl Job {
     }
 }
 
+/// Ends this process when nobody waits for its proof anymore.
+///
+/// neptune-core cancels a job by killing `neptune-prover`. Without this, the
+/// proof would be completed for nobody, and hold the GPU's memory while the
+/// next job wants it.
+///
+/// Whoever started this process is either `neptune-prover`, in which case
+/// its death is what to wait for, or a shell that `neptune-prover` started,
+/// which survives it. In that case, `neptune-prover` usually is the reader
+/// of the pipe that is this process's standard output, and the pipe breaks
+/// when it dies.
+#[cfg(unix)]
+fn exit_when_abandoned() {
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    unsafe extern "C" {
+        fn poll(fds: *mut PollFd, num_fds: u64, timeout: i32) -> i32;
+        fn getppid() -> i32;
+    }
+    const POLLERR: i16 = 0x8;
+    const STDOUT: i32 = 1;
+
+    // SAFETY: no preconditions.
+    let parent = unsafe { getppid() };
+    std::thread::spawn(move || {
+        loop {
+            let mut stdout = PollFd {
+                fd: STDOUT,
+                events: 0,
+                revents: 0,
+            };
+            // SAFETY: one valid entry, as announced; returns at once.
+            let num_events = unsafe { poll(&mut stdout, 1, 0) };
+            let is_pipe_broken = num_events > 0 && stdout.revents & POLLERR != 0;
+            // SAFETY: no preconditions.
+            let is_orphan = unsafe { getppid() } != parent;
+            if is_pipe_broken || is_orphan {
+                std::process::exit(1);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
+}
+
+#[cfg(not(unix))]
+fn exit_when_abandoned() {}
+
 fn main() {
+    exit_when_abandoned();
     let mut job = String::new();
     std::io::stdin()
         .read_to_string(&mut job)
