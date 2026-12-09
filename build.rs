@@ -17,65 +17,66 @@ mod extension;
 #[path = "build_tape.rs"]
 mod tape;
 
+/// On how many cosets of the trace domain the quotient needs the given
+/// constraint, less one; see `quotient::Derivation`. A constraint of degree
+/// `d` is a polynomial of about `d·n` coefficients for a trace domain of
+/// length `n`. The constraints of the first and of the last row are divided
+/// by a zerofier of degree 1, the others by one of degree about `n`.
+fn coset_class<II: InputIndicator>(constraint: &ConstraintCircuit<II>, section: usize) -> usize {
+    let degree = usize::try_from(constraint.degree()).unwrap_or(0);
+    let is_edge = section == 0 || section == 3;
+    let num_cosets = if is_edge {
+        degree
+    } else {
+        degree.saturating_sub(1)
+    };
+    assert!(
+        num_cosets <= NUM_COSET_CLASSES,
+        "constraint of degree {degree}"
+    );
+    num_cosets.max(1) - 1
+}
+
+/// The number of cosets of the trace domain in the quotient domain that the
+/// degrees of the constraints call for.
+const NUM_COSET_CLASSES: usize = 4;
+
 /// The tape that computes, for one row, the inner products of the four
-/// constraint sections with their weights. Sections that are not included
-/// contribute nothing.
-fn air_tape_of(constraints: &Constraints, includes: [bool; 4]) -> tape::Tape {
+/// constraint sections with their weights, for the constraints of at least
+/// the given class; see [`coset_class`].
+fn air_tape(constraints: &Constraints, min_class: usize) -> tape::Tape {
     fn section<II: InputIndicator + tape::TapeInput>(
         builder: &mut tape::TapeBuilder,
         constraints: &[ConstraintCircuit<II>],
         index: usize,
         first_weight: &mut usize,
-        is_included: bool,
+        min_class: usize,
     ) {
-        if !is_included {
-            *first_weight += constraints.len();
-            return;
-        }
         // Same order as the Rust backend: constraints that evaluate to base
         // field elements come first.
         let (main_constraints, aux_constraints): (Vec<_>, Vec<_>) = constraints
             .iter()
             .partition(|constraint| constraint.evaluates_to_base_element());
+        let mut is_empty = true;
         for constraint in main_constraints.into_iter().chain(aux_constraints) {
-            let value = builder.evaluate(constraint);
-            builder.accumulate(value, *first_weight);
+            let class = coset_class(constraint, index);
+            if class >= min_class {
+                let value = builder.evaluate(constraint);
+                builder.accumulate(value, *first_weight, class);
+                is_empty = false;
+            }
             *first_weight += 1;
         }
-        builder.end_section(index, true);
+        builder.end_section(index, !is_empty);
     }
 
     let mut builder = tape::TapeBuilder::default();
     let mut first_weight = 0;
-    let [init, cons, tran, term] = includes;
-    section(
-        &mut builder,
-        &constraints.init(),
-        0,
-        &mut first_weight,
-        init,
-    );
-    section(
-        &mut builder,
-        &constraints.cons(),
-        1,
-        &mut first_weight,
-        cons,
-    );
-    section(
-        &mut builder,
-        &constraints.tran(),
-        2,
-        &mut first_weight,
-        tran,
-    );
-    section(
-        &mut builder,
-        &constraints.term(),
-        3,
-        &mut first_weight,
-        term,
-    );
+    let weight = &mut first_weight;
+    section(&mut builder, &constraints.init(), 0, weight, min_class);
+    section(&mut builder, &constraints.cons(), 1, weight, min_class);
+    section(&mut builder, &constraints.tran(), 2, weight, min_class);
+    section(&mut builder, &constraints.term(), 3, weight, min_class);
     // Reordering the operations for longer runs of the same opcode is
     // possible, see `TapeBuilder::schedule`, but does not pay off: values
     // then live longer, and the machine's memory traffic outweighs the
@@ -150,47 +151,71 @@ fn main() {
     ];
     let constraints = constraints.combine_with_substitution_induced_constraints(substitutions);
 
-    let air_tape = air_tape_of(&constraints, [true; 4]);
-    // The constraints that hold in the first or the last row only, and the
-    // highest degree of the others; see `quotient::LastCoset`.
-    let air_edge_tape = air_tape_of(&constraints, [true, false, false, true]);
-    let inner_degree = constraints
-        .cons()
+    // One tape per coset of the trace domain: on coset `k`, only the
+    // constraints of class `k` or above are evaluated.
+    let air_tapes = (0..NUM_COSET_CLASSES)
+        .map(|min_class| air_tape(&constraints, min_class))
+        .collect::<Vec<_>>();
+    for (min_class, tape) in air_tapes.iter().enumerate() {
+        println!(
+            "cargo::warning=AIR tape for classes from {min_class}: {} operations, {} constants, \
+             {} words of memory",
+            tape.num_ops,
+            tape.constants.len(),
+            tape.num_words,
+        );
+    }
+    let air_tape_num_words = air_tapes.iter().map(|tape| tape.num_words).max().unwrap();
+    let max_degree = (constraints
+        .init()
         .iter()
-        .map(|constraint| constraint.degree())
-        .chain(
-            constraints
-                .tran()
-                .iter()
-                .map(|constraint| constraint.degree()),
-        )
-        .max()
-        .unwrap();
-    println!(
-        "cargo::warning=AIR tape: {} operations in {} runs, {} constants, {} words of memory",
-        air_tape.num_ops,
-        air_tape.num_runs,
-        air_tape.constants.len(),
-        air_tape.num_words,
-    );
+        .map(|constraint| constraint.degree()))
+    .chain(
+        constraints
+            .cons()
+            .iter()
+            .map(|constraint| constraint.degree()),
+    )
+    .chain(
+        constraints
+            .tran()
+            .iter()
+            .map(|constraint| constraint.degree()),
+    )
+    .chain(
+        constraints
+            .term()
+            .iter()
+            .map(|constraint| constraint.degree()),
+    )
+    .max()
+    .unwrap();
     let num_constraints = constraints.init.len()
         + constraints.cons.len()
         + constraints.tran.len()
         + constraints.term.len();
     let tapes = format!(
         "pub const AIR_NUM_CONSTRAINTS: usize = {num_constraints};\n\
-         pub const AIR_TAPE: &[u64] = &{:?};\npub const AIR_TAPE_CONSTANTS: &[u64] = &{:?};\n\
-         pub const AIR_TAPE_NUM_WORDS: usize = {};\n\
-         pub const AIR_EDGE_TAPE: &[u64] = &{:?};\n\
-         pub const AIR_EDGE_TAPE_CONSTANTS: &[u64] = &{:?};\n\
-         pub const AIR_INNER_DEGREE: usize = {inner_degree};\n",
-        air_tape.ops,
-        air_tape.constants,
-        air_tape.num_words,
-        air_edge_tape.ops,
-        air_edge_tape.constants,
+         /// The highest degree of any constraint.\n\
+         pub const AIR_MAX_DEGREE: usize = {max_degree};\n\
+         /// Per coset of the trace domain in the quotient domain: the tape for\n\
+         /// the constraints that are evaluated there, and its constants.\n\
+         pub const AIR_TAPES: [(&[u64], &[u64]); {NUM_COSET_CLASSES}] = [{}];\n\
+         pub const AIR_TAPE_NUM_WORDS: usize = {air_tape_num_words};\n",
+        air_tapes
+            .iter()
+            .map(|tape| {
+                // an empty array would have no address on the GPU
+                let constants = if tape.constants.is_empty() {
+                    &[0][..]
+                } else {
+                    &tape.constants[..]
+                };
+                format!("(&{:?}, &{constants:?})", tape.ops)
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
     );
-    assert!(air_edge_tape.num_words <= air_tape.num_words);
     let mut tapes = tapes;
     tapes += &format!(
         "/// See `instruction_table` in build_extension.rs.\n\
@@ -242,7 +267,7 @@ fn main() {
         Path::new(&out_dir).join("tape_sizes.cuh"),
         format!(
             "#define AIR_TAPE_NUM_WORDS {}\n#define FILL_TAPE_NUM_WORDS {}\n",
-            air_tape.num_words.max(1),
+            air_tape_num_words.max(1),
             fill_tape_num_words.max(1),
         ),
     )

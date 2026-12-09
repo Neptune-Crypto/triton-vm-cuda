@@ -707,14 +707,24 @@ __device__ __forceinline__ void stm(u64 *m, u32 d, X v) {
 // The value of row `r` goes to slot `r * out_stride + out_offset` of three
 // columns of `n * out_stride` base field elements.
 //
-// The part of the value that is due to the consistency and transition
-// constraints also goes to row `r` of the three columns `out_inner`, unless
-// that is null.
+// Every constraint belongs to one of four classes, see `coset_class` in
+// build.rs. The part of the value that is due to the constraints of class
+// `i` also goes to row `r` of the three columns `out_classes.columns[i]`,
+// unless that is null.
+struct ClassOutputs {
+    u64 *columns[3];
+};
+__device__ __forceinline__ void store_row(u64 *columns, u64 n, u64 r, X value) {
+    if (!columns) return;
+    columns[r] = value.c0;
+    columns[n + r] = value.c1;
+    columns[2 * n + r] = value.c2;
+}
 __global__ void k_air_tape(const u64 *main, const u64 *aux, u64 n, u64 unit_distance,
                            const u64 *chal, const u64 *wt, const u64 *tape, u32 tape_len,
                            const u64 *consts, u64 coset_offset, const u64 *tw, u64 cons_zinv,
                            u64 omega_inv, u64 *out, u64 out_stride, u64 out_offset,
-                           u64 *out_inner) {
+                           ClassOutputs out_classes) {
     u64 r = (u64)blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= n) return;
     u64 rn = r + unit_distance;
@@ -733,35 +743,48 @@ __global__ void k_air_tape(const u64 *main, const u64 *aux, u64 n, u64 unit_dist
 
     u64 m[AIR_TAPE_NUM_WORDS];
     X last = X::zero(), before_last = X::zero();
-    // the sections' sums: of the first and the last, and of the two between
-    X edge = X::zero(), inner = X::zero();
-    X acc = X::zero();
+    // The classes' sums, and their sums over the sections so far. They are
+    // variables of their own: an array that is indexed by an operation's
+    // class would live in memory.
+    X quotient_0 = X::zero(), quotient_1 = X::zero(), quotient_2 = X::zero(),
+      quotient_3 = X::zero();
+    X acc_0 = X::zero(), acc_1 = X::zero(), acc_2 = X::zero(), acc_3 = X::zero();
+#define TAPE_ACCUMULATE(term) \
+    { \
+        X product = ldw(wt, b & 0xFFF) * (term); \
+        switch (b >> 12) { \
+        case 0: acc_0 = acc_0 + product; break; \
+        case 1: acc_1 = acc_1 + product; break; \
+        case 2: acc_2 = acc_2 + product; break; \
+        default: acc_3 = acc_3 + product; break; \
+        } \
+    }
     u32 pc = 0;
     while (pc < tape_len) {
         TAPE_FETCH
         switch (code) {
         TAPE_COMMON_OPS
-        case 19: TAPE_RUN(acc = acc + ldw(wt, b) * B{TAPE_BA})
-        case 20: TAPE_RUN(acc = acc + ldw(wt, b) * TAPE_XA)
+        case 19: TAPE_RUN(TAPE_ACCUMULATE(B{TAPE_BA}))
+        case 20: TAPE_RUN(TAPE_ACCUMULATE(TAPE_XA))
         case 21:
-            TAPE_RUN(X term = acc * B{zinv[a]};
-                     if (a == 1 || a == 2) inner = inner + term;
-                     else edge = edge + term;
-                     acc = X::zero())
+            TAPE_RUN(B zerofier_inverse = B{zinv[a]};
+                     quotient_0 = quotient_0 + acc_0 * zerofier_inverse;
+                     quotient_1 = quotient_1 + acc_1 * zerofier_inverse;
+                     quotient_2 = quotient_2 + acc_2 * zerofier_inverse;
+                     quotient_3 = quotient_3 + acc_3 * zerofier_inverse;
+                     acc_0 = acc_1 = acc_2 = acc_3 = X::zero())
         default: break;
         }
     }
-    X quotient = edge + inner;
+    X quotient = quotient_0 + quotient_1 + quotient_2 + quotient_3;
     u64 slot = r * out_stride + out_offset;
     u64 out_len = n * out_stride;
     out[slot] = quotient.c0;
     out[out_len + slot] = quotient.c1;
     out[2 * out_len + slot] = quotient.c2;
-    if (out_inner) {
-        out_inner[r] = inner.c0;
-        out_inner[n + r] = inner.c1;
-        out_inner[2 * n + r] = inner.c2;
-    }
+    store_row(out_classes.columns[0], n, r, quotient_0);
+    store_row(out_classes.columns[1], n, r, quotient_1);
+    store_row(out_classes.columns[2], n, r, quotient_2);
 }
 
 // Fills columns that are derived from other columns of the same row, or of
@@ -1799,10 +1822,11 @@ void gpu_xpowers_bitrev(u64 *out, int log_n, const u64 *z) {
 void gpu_air_tape(const u64 *main, const u64 *aux, u64 n, u64 unit_distance, const u64 *chal,
                   const u64 *wt, const u64 *tape, u32 tape_len, const u64 *consts,
                   u64 coset_offset, const u64 *tw, u64 cons_zinv, u64 omega_inv, u64 *out,
-                  u64 out_stride, u64 out_offset, u64 *out_inner) {
+                  u64 out_stride, u64 out_offset, u64 *const *out_classes) {
+    ClassOutputs classes{{out_classes[0], out_classes[1], out_classes[2]}};
     k_air_tape<<<grid(n), 256>>>(main, aux, n, unit_distance, chal, wt, tape, tape_len, consts,
                                  coset_offset, tw, cons_zinv, omega_inv, out, out_stride,
-                                 out_offset, out_inner);
+                                 out_offset, classes);
     CHK(cudaGetLastError());
     CHK(cudaDeviceSynchronize());
 }

@@ -19,12 +19,9 @@ use crate::device::DeviceTable;
 use crate::ffi;
 use crate::profiler;
 use crate::tail::DevicePolys;
-use crate::tapes::AIR_EDGE_TAPE;
-use crate::tapes::AIR_EDGE_TAPE_CONSTANTS;
-use crate::tapes::AIR_INNER_DEGREE;
+use crate::tapes::AIR_MAX_DEGREE;
 use crate::tapes::AIR_NUM_CONSTRAINTS;
-use crate::tapes::AIR_TAPE;
-use crate::tapes::AIR_TAPE_CONSTANTS;
+use crate::tapes::AIR_TAPES;
 
 /// The offsets of the cosets of the trace domain that make up the quotient
 /// domain.
@@ -74,25 +71,19 @@ pub fn quotient_segments(
 
     let challenges_buf = Buf::from_slice(x_field_element::as_flat_slice(&challenges.challenges));
     let weights_buf = Buf::from_slice(x_field_element::as_flat_slice(quotient_combination_weights));
-    let tape_buf = Buf::from_raw(AIR_TAPE);
-    let tape_constants_buf = Buf::from_raw(AIR_TAPE_CONSTANTS);
     // The quotient stays while the tables' buffers come and go.
     let quotient_buf = Buf::new_at_end(3 * quotient_domain.len());
     let coset_offset = |coset_index: usize| iota.mod_pow(coset_index as u64) * psi;
 
-    // On the last coset, only the few constraints of the first and the last
-    // row are evaluated, if the others' part of the quotient can be derived
-    // from the other cosets; see `LastCoset`.
-    let last_coset = LastCoset::new(domains, num_cosets, num_trace_randomizers);
-    let edge_tape = last_coset.as_ref().map(|_| {
-        let tape = Buf::from_raw(AIR_EDGE_TAPE);
-        let constants = Buf::from_raw(if AIR_EDGE_TAPE_CONSTANTS.is_empty() {
-            &[0]
-        } else {
-            AIR_EDGE_TAPE_CONSTANTS
-        });
-        (tape, constants)
-    });
+    // Most constraints are not evaluated on all cosets, if their part of the
+    // quotient can be derived from fewer; see `Derivation`. Otherwise, the
+    // first coset's tape, which has all constraints, is used throughout.
+    let derivation = Derivation::new(domains, num_cosets, num_trace_randomizers);
+    let tapes = AIR_TAPES
+        .iter()
+        .take(if derivation.is_some() { num_cosets } else { 1 })
+        .map(|&(tape, constants)| (Buf::from_raw(tape), Buf::from_raw(constants), tape.len()))
+        .collect::<Vec<_>>();
 
     profiler!(start "calculate quotients");
     // Two cosets are done at once, if the values of both tables on both
@@ -144,26 +135,10 @@ pub fn quotient_segments(
             // The consistency zerofier, `X^n - 1`, is constant on the coset.
             let consistency_zerofier_inverse =
                 (working_domain.offset().mod_pow(num_rows as u64) - bfe!(1)).inverse();
-            let is_last = coset_index + 1 == num_cosets;
-            let (tape, tape_len, constants, inner) = match (&last_coset, &edge_tape) {
-                (Some(_), Some((tape, constants))) if is_last => (
-                    tape.as_ptr(),
-                    AIR_EDGE_TAPE.len(),
-                    constants.as_ptr(),
-                    std::ptr::null_mut(),
-                ),
-                (Some(last_coset), _) => (
-                    tape_buf.as_ptr(),
-                    AIR_TAPE.len(),
-                    tape_constants_buf.as_ptr(),
-                    last_coset.inner_values(coset_index),
-                ),
-                _ => (
-                    tape_buf.as_ptr(),
-                    AIR_TAPE.len(),
-                    tape_constants_buf.as_ptr(),
-                    std::ptr::null_mut(),
-                ),
+            let (tape, constants, tape_len) = &tapes[coset_index.min(tapes.len() - 1)];
+            let class_values = match &derivation {
+                Some(derivation) => derivation.class_values(coset_index),
+                None => [std::ptr::null_mut(); 3],
             };
             // SAFETY: the buffers have the lengths the kernel assumes.
             unsafe {
@@ -174,9 +149,9 @@ pub fn quotient_segments(
                     1,
                     challenges_buf.as_ptr(),
                     weights_buf.as_ptr(),
-                    tape,
-                    tape_len as u32,
-                    constants,
+                    tape.as_ptr(),
+                    *tape_len as u32,
+                    constants.as_ptr(),
                     working_domain.offset().raw_u64(),
                     context.twiddles_ptr(),
                     consistency_zerofier_inverse.raw_u64(),
@@ -184,7 +159,7 @@ pub fn quotient_segments(
                     quotient_buf.as_ptr(),
                     num_cosets as u64,
                     coset_index as u64,
-                    inner,
+                    class_values.as_ptr(),
                 );
             }
             profiler!(stop "AIR evaluation");
@@ -199,14 +174,14 @@ pub fn quotient_segments(
     profiler!(stop "calculate quotients");
 
     // The tables' rows in the points of the overflow domain, and in the
-    // points that the last coset is derived from, with the rows that follow
-    // them: all of those in one pass over the tables.
+    // points that the derivation needs, with the rows that follow them: all
+    // of those in one pass over the tables.
     profiler!(start "overflow domain");
     let next_row =
         |domain: ArithmeticDomain| domain.with_offset(domain.offset() * domains.trace.generator());
-    let sample_domain = last_coset
+    let sample_domain = derivation
         .as_ref()
-        .map(|last_coset| last_coset.sample_domain(coset_offset(num_cosets - 1)));
+        .map(|derivation| derivation.sample_domain(coset_offset(num_cosets - 1)));
     let short_domains = domains
         .quotient_overflow
         .into_iter()
@@ -233,10 +208,11 @@ pub fn quotient_segments(
     });
     profiler!(stop "overflow domain");
 
-    if let Some(last_coset) = last_coset {
-        profiler!(start "derive last coset");
+    if let Some(derivation) = derivation {
+        profiler!(start "derive cosets");
         let first_sample_rows = rows_main.len() - 2;
-        last_coset.derive(
+        let (tape, constants, tape_len) = &tapes[0];
+        derivation.derive(
             &offsets,
             context,
             domains.trace,
@@ -248,15 +224,11 @@ pub fn quotient_segments(
                 &rows_aux[first_sample_rows],
                 &rows_aux[first_sample_rows + 1],
             ],
-            [
-                &challenges_buf,
-                &weights_buf,
-                &tape_buf,
-                &tape_constants_buf,
-            ],
+            [&challenges_buf, &weights_buf, tape, constants],
+            *tape_len,
             &quotient_buf,
         );
-        profiler!(stop "derive last coset");
+        profiler!(stop "derive cosets");
     }
 
     // See `Prover::quotient_segments_from_codeword` for the reasoning.
@@ -435,48 +407,50 @@ pub fn quotient_segments(
     segments
 }
 
-/// Derives the quotient's values on the last coset of the trace domain from
+/// Derives the quotient's values on some cosets of the trace domain from
 /// its values on the other cosets.
 ///
-/// The quotient is a sum of four parts, one per kind of constraint. Take the
-/// part `f` of the consistency and transition constraints, which is where
-/// almost all of the work is: its constraints are divided by a zerofier of
-/// degree about `n`, the length of the trace domain, so with constraints of
-/// degree 4, `f` has only few more than `3n` coefficients, while the quotient
-/// domain has `4n` points.
+/// The quotient is a sum of polynomials, one per constraint: the constraint
+/// over the trace polynomials, divided by a zerofier. Let `n` be the length
+/// of the trace domain. A constraint of degree `d` has about `d·n`
+/// coefficients, and almost all constraints are divided by a zerofier of
+/// degree about `n`: their part of the quotient has few more than `(d-1)·n`
+/// coefficients, while the quotient domain has `4n` points. Only the
+/// constraints of the first and the last row are divided by a zerofier of
+/// degree 1.
 ///
-/// Write `f = Σ_j x^(jn)·f_j` with `f_j` of degree less than `n`, for `j` up
-/// to `d`, the number of cosets other than the last one. On the coset with
-/// offset `s`, `x^n` is the constant `c = s^n`, so the values of `f` there
-/// are those of `g_c = Σ_j c^j·f_j`, whose coefficients the inverse transform
-/// of the values gives. The coefficients of `g_c` are polynomials in `c` of
-/// degree `d`: were it not for `f_d`, `d` cosets would determine them, and
-/// with them `g_c` for the last coset, by interpolation. With the weights
-/// `λ_k` of that interpolation,
+/// Let `f` be the part of the quotient of all constraints that give rise to
+/// few more than `j·n` coefficients: the constraints of class `j - 1`, see
+/// `coset_class` in build.rs. Write `f = Σ_i x^(i·n)·f_i` with `f_i` of
+/// degree less than `n`, for `i` up to `j`. On the coset with offset `s`,
+/// `x^n` is the constant `c = s^n`, so the values of `f` there are those of
+/// `g_c = Σ_i c^i·f_i`, whose coefficients the inverse transform of the values
+/// gives. The coefficients of `g_c` are polynomials in `c` of degree `j`:
+/// were it not for `f_j`, the first `j` cosets would determine them, and with
+/// them `g_c` for any other coset, by interpolation. With the weights `λ_k`
+/// of that interpolation for the coset `m`,
 ///
-///   g_last = Σ_k λ_k·g_k + (c_last^d - Σ_k λ_k·c_k^d)·f_d.
+///   g_m = Σ_k λ_k·g_k + (c_m^j - Σ_k λ_k·c_k^j)·f_j.
 ///
-/// `f_d` has few coefficients: fewer than the overflow domain has points. It
+/// `f_j` has few coefficients: fewer than the overflow domain has points. It
 /// follows from the values of `f` in as many points of the last coset, which
 /// make for a coset of a short subgroup. Those values are cheap: the tables'
 /// rows in few points come from the interpolants' coefficients.
 ///
-/// The constraints of the first and the last row are divided by a zerofier
-/// of degree 1: their part of the quotient has as many coefficients as the
-/// quotient domain has points, and then some. It is evaluated on all
-/// cosets; those constraints are few.
-struct LastCoset {
-    /// The part `f` of the quotient on all cosets but the last, coset by
-    /// coset, as three columns each.
-    inner: Buf,
+/// So the constraints of class `j - 1` are evaluated on the first `j` cosets
+/// only. Hardly any constraint is evaluated on the last coset.
+struct Derivation {
+    /// The part of the quotient of the constraints of class `j - 1` on the
+    /// first `j` cosets, coset by coset, as three columns each, for `j` from
+    /// 1 to 3.
+    class_values: [Buf; 3],
     n: usize,
-    num_known_cosets: usize,
     sample_len: usize,
 }
 
-impl LastCoset {
-    /// `None` if the last coset cannot be derived, or if there is no
-    /// memory for doing so.
+impl Derivation {
+    /// `None` if the quotient cannot be derived, or if there is no memory
+    /// for doing so.
     fn new(
         domains: ProverDomains,
         num_cosets: usize,
@@ -484,46 +458,61 @@ impl LastCoset {
     ) -> Option<Self> {
         let n = domains.trace.len();
         let sample_len = domains.quotient_overflow?.len();
-        let num_known_cosets = num_cosets.checked_sub(1)?;
 
-        // The constraints are over polynomials of degree `n + r - 1`; the
-        // transition zerofier, which has the lower degree, has degree `n - 1`.
-        let trace_polynomial_degree = (n + num_trace_randomizers).checked_sub(1)?;
-        let num_coefficients = (AIR_INNER_DEGREE * trace_polynomial_degree + 2).checked_sub(n)?;
-        let is_derivable = num_known_cosets >= 1
+        // Constraints of degree `d` are over polynomials of degree
+        // `n + r - 1`. Divided by the transition zerofier, of degree `n - 1`,
+        // that makes for `d·(n + r - 1) - n + 2` coefficients, which is at
+        // most `sample_len` more than `(d - 1)·n` if this holds for the
+        // highest degree. That then also goes for the constraints that are
+        // divided by a zerofier of degree 1, with `d·n` in place of
+        // `(d - 1)·n`.
+        let num_excess_coefficients = AIR_MAX_DEGREE * num_trace_randomizers.checked_sub(1)? + 2;
+        let is_derivable = num_cosets == AIR_TAPES.len()
             && sample_len <= n
             && n.is_multiple_of(sample_len)
-            && num_coefficients <= num_known_cosets * n + sample_len;
+            && num_excess_coefficients <= sample_len;
         if !is_derivable {
             return None;
         }
         Some(Self {
-            inner: Buf::try_new(num_known_cosets * 3 * n)?,
+            class_values: [
+                Buf::try_new(3 * n)?,
+                Buf::try_new(2 * 3 * n)?,
+                Buf::try_new(3 * 3 * n)?,
+            ],
             n,
-            num_known_cosets,
             sample_len,
         })
     }
 
-    /// Where the kernel puts the part `f` of the quotient on the given coset.
-    fn inner_values(&self, coset_index: usize) -> *mut u64 {
-        assert!(coset_index < self.num_known_cosets);
-        // SAFETY: within the buffer.
-        unsafe { self.inner.as_ptr().add(coset_index * 3 * self.n) }
+    /// Where the kernel puts the classes' parts of the quotient on the given
+    /// coset: null for the classes that are not evaluated there.
+    fn class_values(&self, coset_index: usize) -> [*mut u64; 3] {
+        [0, 1, 2].map(|class| {
+            if coset_index > class {
+                return std::ptr::null_mut();
+            }
+            // SAFETY: within the buffer.
+            unsafe {
+                self.class_values[class]
+                    .as_ptr()
+                    .add(coset_index * 3 * self.n)
+            }
+        })
     }
 
-    /// The points of the last coset in which `f` is evaluated.
+    /// The points of the last coset in which the constraints are evaluated.
     fn sample_domain(&self, last_offset: BFieldElement) -> ArithmeticDomain {
         ArithmeticDomain::of_length(self.sample_len)
             .unwrap()
             .with_offset(last_offset)
     }
 
-    /// Adds the part `f` of the quotient on the last coset to the quotient's
-    /// values, given the tables' rows in the points of the sample domain, the
-    /// rows that follow those, and what the kernel that evaluates the
-    /// constraints needs: challenges, weights, tape, and the tape's
-    /// constants.
+    /// Adds the classes' parts of the quotient on the cosets they were not
+    /// evaluated on to the quotient's values, given the tables' rows in the
+    /// points of the sample domain, the rows that follow those, and what the
+    /// kernel that evaluates the constraints needs: challenges, weights, the
+    /// tape with all constraints, and that tape's constants.
     #[allow(clippy::too_many_arguments)]
     fn derive(
         self,
@@ -533,15 +522,16 @@ impl LastCoset {
         rows_main: [&Array2<BFieldElement>; 2],
         rows_aux: [&Array2<XFieldElement>; 2],
         [challenges, weights, tape, tape_constants]: [&Buf; 4],
+        tape_len: usize,
         quotient: &Buf,
     ) {
-        let (n, d, sample_len) = (self.n, self.num_known_cosets, self.sample_len);
+        let (n, sample_len) = (self.n, self.sample_len);
         let log_n = context.log_n;
         let num_cosets = offsets.len();
-        let last_offset = offsets[d];
+        let last_offset = offsets[num_cosets - 1];
         let sample_domain = self.sample_domain(last_offset);
 
-        // The values of `f` in the sample points: the kernel sees a table
+        // The classes' values in the sample points: the kernel sees a table
         // whose first half are the rows in those points, and whose second
         // half are the rows that follow them.
         let main_columns = (0..rows_main[0].ncols())
@@ -564,7 +554,8 @@ impl LastCoset {
         );
         let sample_generator = BFieldElement::primitive_root_of_unity(sample_len as u64).unwrap();
         let sample_points = Buf::powers(sample_generator, sample_len);
-        let (total, inner) = (Buf::new(6 * sample_len), Buf::new(6 * sample_len));
+        let total = Buf::new(6 * sample_len);
+        let samples = [(); 3].map(|()| Buf::new(6 * sample_len));
         let consistency_zerofier_inverse = (last_offset.mod_pow(n as u64) - bfe!(1)).inverse();
         // SAFETY: the buffers have the lengths the kernel assumes.
         unsafe {
@@ -576,7 +567,7 @@ impl LastCoset {
                 challenges.as_ptr(),
                 weights.as_ptr(),
                 tape.as_ptr(),
-                AIR_TAPE.len() as u32,
+                tape_len as u32,
                 tape_constants.as_ptr(),
                 last_offset.raw_u64(),
                 sample_points.as_ptr(),
@@ -585,71 +576,42 @@ impl LastCoset {
                 total.as_ptr(),
                 1,
                 0,
-                inner.as_ptr(),
+                samples.each_ref().map(Buf::as_ptr).as_ptr(),
             );
         }
-        let mut sample_columns = vec![bfe!(0); 6 * sample_len];
-        inner.download(&mut sample_columns);
-        let sample_values = (0..sample_len)
-            .map(|i| XFieldElement::new([0, 1, 2].map(|k| sample_columns[2 * k * sample_len + i])));
+        let sample_values = samples.map(|samples| {
+            let mut columns = vec![bfe!(0); 6 * sample_len];
+            samples.download(&mut columns);
+            (0..sample_len)
+                .map(|i| XFieldElement::new([0, 1, 2].map(|k| columns[2 * k * sample_len + i])))
+                .collect::<Vec<_>>()
+        });
 
-        // g_k for the known cosets: the inverse transform also undoes the
-        // coset's offset.
+        // The twiddle factors of the transforms to and from the cosets. An
+        // inverse transform also undoes the coset's offset.
         let inverse_generator = trace_domain.generator().inverse();
         let inverse_twiddles = Buf::powers(inverse_generator, (n / 2).max(1));
-        let scaled_twiddles = Buf::new(n);
-        let len_inverse = bfe!(n as u64).inverse();
-        for (k, &offset) in offsets[..d].iter().enumerate() {
-            // SAFETY: the buffers have the lengths the kernels assume.
+        let scaled_twiddles = |twiddles: *const u64, offset: BFieldElement| {
+            let scaled_twiddles = Buf::new(n);
+            // SAFETY: the buffers have the lengths the kernel assumes.
             unsafe {
                 ffi::gpu_scaled_twiddles(
                     scaled_twiddles.as_ptr(),
                     log_n as i32,
-                    inverse_twiddles.as_ptr(),
-                    offset.inverse().raw_u64(),
-                );
-                ffi::gpu_ntt_dif(
-                    self.inner_values(k),
-                    3,
-                    log_n as i32,
-                    scaled_twiddles.as_ptr(),
-                    len_inverse.raw_u64(),
+                    twiddles,
+                    offset.raw_u64(),
                 );
             }
-        }
-
-        // Σ_k λ_k·g_k
+            scaled_twiddles
+        };
+        let len_inverse = bfe!(n as u64).inverse();
         let c = offsets
             .iter()
             .map(|offset| offset.mod_pow(n as u64))
             .collect::<Vec<_>>();
-        let lambda = (0..d)
-            .map(|k| {
-                let others = (0..d).filter(|&j| j != k);
-                let numerator = others
-                    .clone()
-                    .fold(bfe!(1), |product, j| product * (c[d] - c[j]));
-                let denominator = others.fold(bfe!(1), |product, j| product * (c[k] - c[j]));
-                numerator / denominator
-            })
-            .collect::<Vec<_>>();
-        let last = Buf::new(3 * n);
-        for (k, lambda) in lambda.iter().enumerate() {
-            // SAFETY: both hold three columns of `n` elements.
-            unsafe {
-                ffi::gpu_add_scaled(
-                    last.as_ptr(),
-                    self.inner_values(k),
-                    3 * n as u64,
-                    lambda.raw_u64(),
-                    i32::from(k == 0),
-                );
-            }
-        }
-        drop(self.inner);
 
-        // That sum's values in the sample points: those of its remainder
-        // modulo `x^len - offset^len`.
+        // The remainder modulo `x^len - offset^len` has a polynomial's values
+        // in the sample points.
         let log_sample_len = sample_len.ilog2() as usize;
         let num_terms = n / sample_len;
         let natural_powers =
@@ -666,37 +628,6 @@ impl LastCoset {
             .collect::<Vec<_>>();
         let reversed_powers = Buf::from_slice(&reversed_powers);
         let remainder = Buf::new(3 * sample_len);
-        // SAFETY: the buffers have the lengths the kernel assumes.
-        unsafe {
-            ffi::gpu_reduce_short(
-                last.as_ptr(),
-                3,
-                log_n as i32,
-                log_sample_len as i32,
-                reversed_powers.as_ptr(),
-                1,
-                remainder.as_ptr(),
-            );
-        }
-        let mut remainder_columns = vec![bfe!(0); 3 * sample_len];
-        remainder.download(&mut remainder_columns);
-        let remainder = (0..sample_len)
-            .map(|i| XFieldElement::new([0, 1, 2].map(|k| remainder_columns[k * sample_len + i])))
-            .collect::<Vec<_>>();
-        let sum_values = sample_domain.evaluate(&Polynomial::new(remainder));
-
-        // f_d, and with it g_last
-        let power = |x: BFieldElement| x.mod_pow(d as u64);
-        let kappa = power(c[d])
-            - (0..d)
-                .map(|k| lambda[k] * power(c[k]))
-                .sum::<BFieldElement>();
-        let kappa_inverse = kappa.inverse();
-        let high_values = sample_values
-            .zip(sum_values)
-            .map(|(value, sum_value)| (value - sum_value) * kappa_inverse)
-            .collect::<Vec<_>>();
-        let high_coefficients = sample_domain.interpolate(&high_values).into_coefficients();
         let position = |index: usize, k: usize| {
             let reversed = match log_n {
                 0 => 0,
@@ -704,54 +635,137 @@ impl LastCoset {
             };
             ((k << log_n) + reversed) as u64
         };
-        let (positions, values): (Vec<_>, Vec<_>) = high_coefficients
-            .iter()
-            .enumerate()
-            .flat_map(|(i, &coefficient)| {
-                let value = coefficient * kappa;
-                [0, 1, 2].map(|k| (position(i, k), value.coefficients[k].raw_u64()))
-            })
-            .unzip();
-        if !positions.is_empty() {
-            let (positions, values) = (Buf::from_raw(&positions), Buf::from_raw(&values));
-            // SAFETY: the positions are within the buffer.
-            unsafe {
-                ffi::gpu_poke_add(
-                    last.as_ptr(),
-                    positions.as_ptr(),
-                    values.as_ptr(),
-                    positions.len() as u64,
-                );
-            }
-        }
 
-        // The values on the last coset join those of the other constraints.
-        // SAFETY: the buffers have the lengths the kernels assume.
-        unsafe {
-            ffi::gpu_scaled_twiddles(
-                scaled_twiddles.as_ptr(),
-                log_n as i32,
-                context.twiddles_ptr(),
-                last_offset.raw_u64(),
-            );
-            ffi::gpu_ntt_dit(
-                last.as_ptr(),
-                last.as_ptr(),
-                3,
-                log_n as i32,
-                scaled_twiddles.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-            );
-            ffi::gpu_add_columns(
-                quotient.as_ptr(),
-                (num_cosets * n) as u64,
-                last.as_ptr(),
-                n as u64,
-                num_cosets as u64,
-                d as u64,
-            );
+        let derived = Buf::new(3 * n);
+        for (class, (values, sample_values)) in
+            self.class_values.into_iter().zip(sample_values).enumerate()
+        {
+            // The class's part `f` of the quotient is known on the first `j`
+            // cosets: g_k for those.
+            let j = class + 1;
+            for (k, &offset) in offsets[..j].iter().enumerate() {
+                let twiddles = scaled_twiddles(inverse_twiddles.as_ptr(), offset.inverse());
+                // SAFETY: the buffers have the lengths the kernel assumes.
+                unsafe {
+                    ffi::gpu_ntt_dif(
+                        values.as_ptr().add(k * 3 * n),
+                        3,
+                        log_n as i32,
+                        twiddles.as_ptr(),
+                        len_inverse.raw_u64(),
+                    );
+                }
+            }
+
+            // The last coset comes first: it gives f_j.
+            let mut high_coefficients = None;
+            for m in (j..num_cosets).rev() {
+                // Σ_k λ_k·g_k
+                let lambda = (0..j)
+                    .map(|k| {
+                        let others = (0..j).filter(|&i| i != k);
+                        let numerator = others
+                            .clone()
+                            .fold(bfe!(1), |product, i| product * (c[m] - c[i]));
+                        let denominator =
+                            others.fold(bfe!(1), |product, i| product * (c[k] - c[i]));
+                        numerator / denominator
+                    })
+                    .collect::<Vec<_>>();
+                for (k, lambda) in lambda.iter().enumerate() {
+                    // SAFETY: both hold three columns of `n` elements.
+                    unsafe {
+                        ffi::gpu_add_scaled(
+                            derived.as_ptr(),
+                            values.as_ptr().add(k * 3 * n),
+                            3 * n as u64,
+                            lambda.raw_u64(),
+                            i32::from(k == 0),
+                        );
+                    }
+                }
+                let power = |x: BFieldElement| x.mod_pow(j as u64);
+                let kappa = power(c[m])
+                    - (0..j)
+                        .map(|k| lambda[k] * power(c[k]))
+                        .sum::<BFieldElement>();
+
+                let high_coefficients = high_coefficients.get_or_insert_with(|| {
+                    // SAFETY: the buffers have the lengths the kernel assumes.
+                    unsafe {
+                        ffi::gpu_reduce_short(
+                            derived.as_ptr(),
+                            3,
+                            log_n as i32,
+                            log_sample_len as i32,
+                            reversed_powers.as_ptr(),
+                            1,
+                            remainder.as_ptr(),
+                        );
+                    }
+                    let mut remainder_columns = vec![bfe!(0); 3 * sample_len];
+                    remainder.download(&mut remainder_columns);
+                    let remainder = (0..sample_len)
+                        .map(|i| {
+                            XFieldElement::new(
+                                [0, 1, 2].map(|k| remainder_columns[k * sample_len + i]),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    let sum_values = sample_domain.evaluate(&Polynomial::new(remainder));
+                    let kappa_inverse = kappa.inverse();
+                    let high_values = sample_values
+                        .iter()
+                        .zip(sum_values)
+                        .map(|(&value, sum_value)| (value - sum_value) * kappa_inverse)
+                        .collect::<Vec<_>>();
+                    sample_domain.interpolate(&high_values).into_coefficients()
+                });
+
+                // g_m, and its values on the coset, which join those of the
+                // constraints that were evaluated there
+                let (positions, values): (Vec<_>, Vec<_>) = high_coefficients
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, &coefficient)| {
+                        let value = coefficient * kappa;
+                        [0, 1, 2].map(|k| (position(i, k), value.coefficients[k].raw_u64()))
+                    })
+                    .unzip();
+                let twiddles = scaled_twiddles(context.twiddles_ptr(), offsets[m]);
+                // SAFETY: the positions are within the buffer, and the
+                // buffers have the lengths the kernels assume.
+                unsafe {
+                    if !positions.is_empty() {
+                        let (positions, values) =
+                            (Buf::from_raw(&positions), Buf::from_raw(&values));
+                        ffi::gpu_poke_add(
+                            derived.as_ptr(),
+                            positions.as_ptr(),
+                            values.as_ptr(),
+                            positions.len() as u64,
+                        );
+                    }
+                    ffi::gpu_ntt_dit(
+                        derived.as_ptr(),
+                        derived.as_ptr(),
+                        3,
+                        log_n as i32,
+                        twiddles.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        0,
+                    );
+                    ffi::gpu_add_columns(
+                        quotient.as_ptr(),
+                        (num_cosets * n) as u64,
+                        derived.as_ptr(),
+                        n as u64,
+                        num_cosets as u64,
+                        m as u64,
+                    );
+                }
+            }
         }
     }
 }

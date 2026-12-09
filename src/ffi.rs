@@ -135,7 +135,7 @@ unsafe extern "C" {
         out: *mut u64,
         out_stride: u64,
         out_offset: u64,
-        out_inner: *mut u64,
+        out_classes: *const *mut u64,
     );
     #[allow(clippy::too_many_arguments)]
     pub fn gpu_fill_tape(

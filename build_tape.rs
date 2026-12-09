@@ -41,6 +41,10 @@ pub const STORE_B: u8 = 22;
 pub const STORE_X: u8 = 23;
 pub const STORE_B_AS_X: u8 = 24;
 
+/// The second argument of an accumulating operation is the number of the
+/// weight, and, from this bit on, the class of the accumulator.
+pub const ACC_CLASS_SHIFT: usize = 12;
+
 pub trait TapeInput {
     /// The opcode that loads the input, the input's column, and its width.
     fn load(&self) -> (u8, usize, usize);
@@ -313,8 +317,10 @@ impl TapeBuilder {
         self.push(code, width, Arg::Value(a), Arg::None)
     }
 
-    /// Adds the value times weight number `weight` to the accumulator.
-    pub fn accumulate(&mut self, value: Value, weight: usize) {
+    /// Adds the value times weight number `weight` to the accumulator of
+    /// the given class.
+    pub fn accumulate(&mut self, value: Value, weight: usize, class: usize) {
+        assert!(weight < 1 << ACC_CLASS_SHIFT && class < 1 << (16 - ACC_CLASS_SHIFT));
         let code = if self.widths[value] == 1 {
             ACC_B
         } else {
@@ -324,7 +330,7 @@ impl TapeBuilder {
             code,
             dst: None,
             a: Arg::Value(value),
-            b: Arg::Immediate(weight),
+            b: Arg::Immediate(weight | (class << ACC_CLASS_SHIFT)),
         });
     }
 
