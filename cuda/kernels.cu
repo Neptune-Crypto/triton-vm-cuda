@@ -968,7 +968,8 @@ __global__ void k_scaled_twiddles(u64 *out, int log_n, const u64 *tw, u64 offset
 // with shared memory in place of global memory.
 template <int R>
 __device__ __forceinline__ void smem_stage(u64 *sm, int task, int la, int K, int log_g, u64 q,
-                                           u64 j0, int log_n, int lm, const u64 *tw) {
+                                           u64 j0, int log_n, int lm, const u64 *tw,
+                                           bool contiguous = false) {
     int g = task & ((1 << log_g) - 1);
     int r = task >> log_g;
     int qs = 1 << la;
@@ -983,7 +984,7 @@ __device__ __forceinline__ void smem_stage(u64 *sm, int task, int la, int K, int
         u64 first_twiddle = (1ull << (lm - K + la + l)) - 1;
         for (int s = 0; s < (1 << R); s += L) {
             for (int i = 0; i < half; i++) {
-                u64 pos = (u64)(jl + i * qs) * q + j0 + g;
+                u64 pos = (u64)(jl + i * qs) * q + j0 + (contiguous ? 0 : g);
                 u64 u = v[s + i];
                 u64 w = mont_mul(v[s + i + half], tw[first_twiddle + pos]);
                 v[s + i] = fadd(u, w);
@@ -1003,40 +1004,53 @@ __device__ __forceinline__ void smem_stage(u64 *sm, int task, int la, int K, int
 // RA and K - RA layers, each of which keeps its elements in registers.
 template <int RA, int RB>
 __global__ void k_ntt_dit_smem(const u64 *src, u64 *data, u64 ncols, int log_n, int lm, int log_g,
-                               const u64 *tw, const u64 *lo, const u64 *hi) {
+                               const u64 *tw) {
     extern __shared__ u64 sm[];
     const int K = RA + RB;
     const u64 n = 1ull << log_n;
     const int G = 1 << log_g;
     const u64 q = 1ull << (lm - K);
     const u64 per_col = n >> (K + log_g);
-    u64 col = blockIdx.x / per_col, idx = blockIdx.x % per_col;
-    u64 j0 = (idx & ((q >> log_g) - 1)) << log_g;
-    u64 block = idx >> (lm - K - log_g);
-    u64 first = col * n + (block << lm) + j0;
     const int total = (1 << K) << log_g;
-    for (int e = threadIdx.x; e < total; e += blockDim.x) {
-        u64 i = e >> log_g, g = e & (G - 1);
-        sm[e] = src[first + i * q + g];
+    // The first pass's groups are runs of neighboring elements: a block
+    // then works on G runs that follow each other.
+    const bool contiguous = lm == K && log_g > 0;
+    u64 col = blockIdx.x / per_col, idx = blockIdx.x % per_col;
+    u64 j0 = contiguous ? 0 : (idx & ((q >> log_g) - 1)) << log_g;
+    u64 block = contiguous ? 0 : idx >> (lm - K - log_g);
+    u64 first = contiguous ? col * n + (idx << (K + log_g)) : col * n + (block << lm) + j0;
+    if (contiguous) {
+        for (int e = threadIdx.x; e < total; e += blockDim.x)
+            sm[((e & ((1 << K) - 1)) << log_g) + (e >> K)] = src[first + e];
+    } else {
+        for (int e = threadIdx.x; e < total; e += blockDim.x) {
+            u64 i = e >> log_g, g = e & (G - 1);
+            sm[e] = src[first + i * q + g];
+        }
     }
     __syncthreads();
     for (int task = threadIdx.x; task < (total >> RA); task += blockDim.x)
-        smem_stage<RA>(sm, task, 0, K, log_g, q, j0, log_n, lm, tw);
+        smem_stage<RA>(sm, task, 0, K, log_g, q, j0, log_n, lm, tw, contiguous);
     __syncthreads();
     if (RB > 0) {
         for (int task = threadIdx.x; task < (total >> RB); task += blockDim.x)
-            smem_stage<RB>(sm, task, RA, K, log_g, q, j0, log_n, lm, tw);
+            smem_stage<RB>(sm, task, RA, K, log_g, q, j0, log_n, lm, tw, contiguous);
         __syncthreads();
     }
-    for (int e = threadIdx.x; e < total; e += blockDim.x) {
-        u64 i = e >> log_g, g = e & (G - 1);
-        data[first + i * q + g] = sm[e];
+    if (contiguous) {
+        for (int e = threadIdx.x; e < total; e += blockDim.x)
+            data[first + e] = sm[((e & ((1 << K) - 1)) << log_g) + (e >> K)];
+    } else {
+        for (int e = threadIdx.x; e < total; e += blockDim.x) {
+            u64 i = e >> log_g, g = e & (G - 1);
+            data[first + i * q + g] = sm[e];
+        }
     }
 }
 
 template <int RA, int RB>
 static void ntt_dit_smem(const u64 *src, u64 *data, u64 ncols, int log_n, int lm, int log_g,
-                         const u64 *tw, const u64 *lo, const u64 *hi) {
+                         const u64 *tw, cudaStream_t stream) {
     static bool attribute_is_set = false;
     if (!attribute_is_set) {
         CHK(cudaFuncSetAttribute(k_ntt_dit_smem<RA, RB>,
@@ -1047,8 +1061,8 @@ static void ntt_dit_smem(const u64 *src, u64 *data, u64 ncols, int log_n, int lm
     int tasks = total >> (RB > 0 && RB < RA ? RB : RA);
     unsigned threads = tasks >= 256 ? 256 : tasks >= 64 ? 64 : 32;
     u64 blocks = ncols * ((1ull << log_n) >> (RA + RB + log_g));
-    k_ntt_dit_smem<RA, RB><<<(unsigned)blocks, threads, (size_t)total * 8>>>(
-        src, data, ncols, log_n, lm, log_g, tw, lo, hi);
+    k_ntt_dit_smem<RA, RB><<<(unsigned)blocks, threads, (size_t)total * 8, stream>>>(
+        src, data, ncols, log_n, lm, log_g, tw);
 }
 
 // The first pass of `k_ntt_dit_smem`, for two cosets at once: the
@@ -1140,7 +1154,7 @@ static void ntt_dit_first_pass_twice(const u64 *src, u64 *data_a, u64 *data_b, u
 // transform, from local layer `la + R - 1` down to `la`.
 template <int R>
 __device__ __forceinline__ void smem_stage_dif(u64 *sm, int task, int la, int K, int log_g, u64 q,
-                                               u64 j0, int lm, const u64 *tw) {
+                                               u64 j0, int lm, const u64 *tw, bool contiguous) {
     int g = task & ((1 << log_g) - 1);
     int r = task >> log_g;
     int qs = 1 << la;
@@ -1153,7 +1167,7 @@ __device__ __forceinline__ void smem_stage_dif(u64 *sm, int task, int la, int K,
         u64 first_twiddle = (1ull << (lm - K + la + l)) - 1;
         for (int s = 0; s < (1 << R); s += L) {
             for (int i = 0; i < half; i++) {
-                u64 pos = (u64)(jl + i * qs) * q + j0 + g;
+                u64 pos = (u64)(jl + i * qs) * q + j0 + (contiguous ? 0 : g);
                 u64 u = v[s + i], w = v[s + i + half];
                 v[s + i] = fadd(u, w);
                 v[s + i + half] = mont_mul(fsub(u, w), tw[first_twiddle + pos]);
@@ -1175,33 +1189,46 @@ __global__ void k_ntt_dif_smem(u64 *data, u64 ncols, int log_n, int lm, int log_
     const int G = 1 << log_g;
     const u64 q = 1ull << (lm - K);
     const u64 per_col = n >> (K + log_g);
-    u64 col = blockIdx.x / per_col, idx = blockIdx.x % per_col;
-    u64 j0 = (idx & ((q >> log_g) - 1)) << log_g;
-    u64 block = idx >> (lm - K - log_g);
-    u64 first = col * n + (block << lm) + j0;
     const int total = (1 << K) << log_g;
-    for (int e = threadIdx.x; e < total; e += blockDim.x) {
-        u64 i = e >> log_g, g = e & (G - 1);
-        sm[e] = data[first + i * q + g];
+    const bool contiguous = lm == K && log_g > 0;
+    u64 col = blockIdx.x / per_col, idx = blockIdx.x % per_col;
+    u64 j0 = contiguous ? 0 : (idx & ((q >> log_g) - 1)) << log_g;
+    u64 block = contiguous ? 0 : idx >> (lm - K - log_g);
+    u64 first = contiguous ? col * n + (idx << (K + log_g)) : col * n + (block << lm) + j0;
+    if (contiguous) {
+        for (int e = threadIdx.x; e < total; e += blockDim.x)
+            sm[((e & ((1 << K) - 1)) << log_g) + (e >> K)] = data[first + e];
+    } else {
+        for (int e = threadIdx.x; e < total; e += blockDim.x) {
+            u64 i = e >> log_g, g = e & (G - 1);
+            sm[e] = data[first + i * q + g];
+        }
     }
     __syncthreads();
     if (RB > 0) {
         for (int task = threadIdx.x; task < (total >> RB); task += blockDim.x)
-            smem_stage_dif<RB>(sm, task, RA, K, log_g, q, j0, lm, tw);
+            smem_stage_dif<RB>(sm, task, RA, K, log_g, q, j0, lm, tw, contiguous);
         __syncthreads();
     }
     for (int task = threadIdx.x; task < (total >> RA); task += blockDim.x)
-        smem_stage_dif<RA>(sm, task, 0, K, log_g, q, j0, lm, tw);
+        smem_stage_dif<RA>(sm, task, 0, K, log_g, q, j0, lm, tw, contiguous);
     __syncthreads();
-    for (int e = threadIdx.x; e < total; e += blockDim.x) {
-        u64 i = e >> log_g, g = e & (G - 1);
-        data[first + i * q + g] = scale ? mont_mul(sm[e], scale) : sm[e];
+    if (contiguous) {
+        for (int e = threadIdx.x; e < total; e += blockDim.x) {
+            u64 value = sm[((e & ((1 << K) - 1)) << log_g) + (e >> K)];
+            data[first + e] = scale ? mont_mul(value, scale) : value;
+        }
+    } else {
+        for (int e = threadIdx.x; e < total; e += blockDim.x) {
+            u64 i = e >> log_g, g = e & (G - 1);
+            data[first + i * q + g] = scale ? mont_mul(sm[e], scale) : sm[e];
+        }
     }
 }
 
 template <int RA, int RB>
 static void ntt_dif_smem(u64 *data, u64 ncols, int log_n, int lm, int log_g, const u64 *tw,
-                         u64 scale) {
+                         u64 scale, cudaStream_t stream) {
     static bool attribute_is_set = false;
     if (!attribute_is_set) {
         CHK(cudaFuncSetAttribute(k_ntt_dif_smem<RA, RB>,
@@ -1212,12 +1239,85 @@ static void ntt_dif_smem(u64 *data, u64 ncols, int log_n, int lm, int log_g, con
     int tasks = total >> (RB > 0 && RB < RA ? RB : RA);
     unsigned threads = tasks >= 256 ? 256 : tasks >= 64 ? 64 : 32;
     u64 blocks = ncols * ((1ull << log_n) >> (RA + RB + log_g));
-    k_ntt_dif_smem<RA, RB><<<(unsigned)blocks, threads, (size_t)total * 8>>>(data, ncols, log_n, lm,
-                                                                             log_g, tw, scale);
+    k_ntt_dif_smem<RA, RB><<<(unsigned)blocks, threads, (size_t)total * 8, stream>>>(
+        data, ncols, log_n, lm, log_g, tw, scale);
 }
 
-// The layers per pass of the shared-memory NTT: the first pass works on
-// contiguous elements, the others on groups of elements that are far apart.
+// K layers of the shared-memory transforms: K is split into two stages that
+// keep their elements in registers.
+static void ntt_dit_layers(int K, const u64 *src, u64 *data, u64 ncols, int log_n, int lm,
+                           int log_g, const u64 *tw, cudaStream_t stream) {
+    switch (K) {
+    case 1: ntt_dit_smem<1, 0>(src, data, ncols, log_n, lm, log_g, tw, stream); break;
+    case 2: ntt_dit_smem<2, 0>(src, data, ncols, log_n, lm, log_g, tw, stream); break;
+    case 3: ntt_dit_smem<3, 0>(src, data, ncols, log_n, lm, log_g, tw, stream); break;
+    case 4: ntt_dit_smem<4, 0>(src, data, ncols, log_n, lm, log_g, tw, stream); break;
+    case 5: ntt_dit_smem<5, 0>(src, data, ncols, log_n, lm, log_g, tw, stream); break;
+    case 6: ntt_dit_smem<6, 0>(src, data, ncols, log_n, lm, log_g, tw, stream); break;
+    case 7: ntt_dit_smem<4, 3>(src, data, ncols, log_n, lm, log_g, tw, stream); break;
+    case 8: ntt_dit_smem<4, 4>(src, data, ncols, log_n, lm, log_g, tw, stream); break;
+    case 9: ntt_dit_smem<5, 4>(src, data, ncols, log_n, lm, log_g, tw, stream); break;
+    case 10: ntt_dit_smem<5, 5>(src, data, ncols, log_n, lm, log_g, tw, stream); break;
+    case 11: ntt_dit_smem<6, 5>(src, data, ncols, log_n, lm, log_g, tw, stream); break;
+    default: ntt_dit_smem<6, 6>(src, data, ncols, log_n, lm, log_g, tw, stream); break;
+    }
+}
+static void ntt_dif_layers(int K, u64 *data, u64 ncols, int log_n, int lm, int log_g,
+                           const u64 *tw, u64 scale, cudaStream_t stream) {
+    switch (K) {
+    case 1: ntt_dif_smem<1, 0>(data, ncols, log_n, lm, log_g, tw, scale, stream); break;
+    case 2: ntt_dif_smem<2, 0>(data, ncols, log_n, lm, log_g, tw, scale, stream); break;
+    case 3: ntt_dif_smem<3, 0>(data, ncols, log_n, lm, log_g, tw, scale, stream); break;
+    case 4: ntt_dif_smem<4, 0>(data, ncols, log_n, lm, log_g, tw, scale, stream); break;
+    case 5: ntt_dif_smem<5, 0>(data, ncols, log_n, lm, log_g, tw, scale, stream); break;
+    case 6: ntt_dif_smem<6, 0>(data, ncols, log_n, lm, log_g, tw, scale, stream); break;
+    case 7: ntt_dif_smem<4, 3>(data, ncols, log_n, lm, log_g, tw, scale, stream); break;
+    case 8: ntt_dif_smem<4, 4>(data, ncols, log_n, lm, log_g, tw, scale, stream); break;
+    case 9: ntt_dif_smem<5, 4>(data, ncols, log_n, lm, log_g, tw, scale, stream); break;
+    case 10: ntt_dif_smem<5, 5>(data, ncols, log_n, lm, log_g, tw, scale, stream); break;
+    case 11: ntt_dif_smem<6, 5>(data, ncols, log_n, lm, log_g, tw, scale, stream); break;
+    default: ntt_dif_smem<6, 6>(data, ncols, log_n, lm, log_g, tw, scale, stream); break;
+    }
+}
+
+// How the shared-memory transforms of a table go about it.
+//
+// The GPU's memory moves data at about a quarter of the speed of its
+// cache, which holds some 64 MiB. Columns that fit the cache are therefore
+// transformed a few at a time, all passes of one group of columns before
+// the next group: only the first pass reads from memory then, and only the
+// last one's results have to go there. With passes that cheap, three short
+// ones beat two long ones, whose large blocks leave much of the GPU idle.
+// Two groups are in the works at any time, each on a stream of its own:
+// the kernels of one group are too small to keep the GPU busy.
+//
+// Columns that do not fit the cache are transformed all at once, in as few
+// passes as possible.
+struct NttPlan {
+    int num_passes;
+    // The layers of every pass, and the binary logarithm of the number of
+    // groups of 2^layers elements that a block of threads works on. The
+    // first pass works on runs of neighboring elements, the others on
+    // elements that are far apart; their groups are neighbors.
+    int layers[8], log_g[8];
+    // how many columns to transform at a time, and on how many streams
+    u64 columns_per_group;
+    int num_streams;
+};
+
+static const int NTT_MAX_STREAMS = 2;
+static cudaStream_t ntt_stream(int index) {
+    static cudaStream_t streams[NTT_MAX_STREAMS];
+    static bool are_created = false;
+    if (!are_created) {
+        for (int i = 0; i < NTT_MAX_STREAMS; i++) CHK(cudaStreamCreate(&streams[i]));
+        are_created = true;
+    }
+    return streams[index];
+}
+
+// The layers per pass of the transforms of columns that do not fit the
+// cache.
 static int smem_passes(int log_n, u64 ncols, int *layers) {
     const int MAX_FIRST = 11, LATER = 10;
     // Whole tables are too large for anything but the fewest passes.
@@ -1243,6 +1343,48 @@ static int smem_passes(int log_n, u64 ncols, int *layers) {
     layers[0] = first;
     for (int i = 1; i <= num_later; i++) layers[i] = LATER;
     return 1 + num_later;
+}
+
+// The longest columns that are transformed within the cache, and the
+// shortest for which that is worth the many kernels.
+static const int NTT_MAX_LOG_CACHED = 21, NTT_MIN_LOG_CACHED = 16;
+
+static NttPlan ntt_plan(int log_n, u64 ncols) {
+    NttPlan plan;
+    const bool is_cached = log_n >= NTT_MIN_LOG_CACHED && log_n <= NTT_MAX_LOG_CACHED;
+    if (is_cached) {
+        // passes of at most 8 layers, as equal as possible, longest first
+        plan.num_passes = (log_n + 7) / 8;
+        for (int pass = 0; pass < plan.num_passes; pass++)
+            plan.layers[pass] = (log_n + plan.num_passes - 1 - pass) / plan.num_passes;
+        plan.columns_per_group = 1ull << (NTT_MAX_LOG_CACHED - log_n);
+        plan.num_streams = NTT_MAX_STREAMS;
+    } else {
+        plan.num_passes = smem_passes(log_n, ncols, plan.layers);
+        plan.columns_per_group = ncols;
+        plan.num_streams = 1;
+    }
+    int lm = 0;
+    for (int pass = 0; pass < plan.num_passes; pass++) {
+        const int K = plan.layers[pass];
+        lm += K;
+        int log_g;
+        if (is_cached) {
+            // blocks of 2^10 elements in the first pass, 2^12 in the others
+            log_g = (pass == 0 ? 10 : 12) - K;
+            if (log_g < 0) log_g = 0;
+            if (pass == 0 && K + log_g > log_n) log_g = log_n - K;
+        } else {
+            // runs of up to 8 elements
+            log_g = pass == 0 ? 0 : 3;
+        }
+        if (pass > 0 && log_g > lm - K) log_g = lm - K;
+        // 64 KiB of shared memory
+        while (K + log_g > 13) log_g--;
+        plan.log_g[pass] = log_g;
+    }
+    if (plan.columns_per_group > ncols) plan.columns_per_group = ncols;
+    return plan;
 }
 
 // out[t] = base^e, where `e` is `t` with its `log_len` bits reversed, shifted
@@ -1302,11 +1444,7 @@ void gpu_ntt(u64 *data, u64 ncols, int log_n, const u64 *tw, int max_radix) {
 // The number of layers of the first pass of `gpu_ntt_dit`. A `max_radix` of
 // 0 selects the shared-memory NTT.
 int gpu_ntt_first_radix(int log_n, int max_radix) {
-    if (max_radix == 0) {
-        int layers[8];
-        smem_passes(log_n, 1, layers);
-        return layers[0];
-    }
+    if (max_radix == 0) return ntt_plan(log_n, 1).layers[0];
     int R = log_n % max_radix;
     return R == 0 ? max_radix : R;
 }
@@ -1330,34 +1468,25 @@ void gpu_scaled_twiddles(u64 *out, int log_n, const u64 *tw, u64 offset) {
 void gpu_ntt_dit(const u64 *src, u64 *data, u64 ncols, int log_n, const u64 *tw, const u64 *lo,
                  const u64 *hi, int max_radix) {
     if (max_radix == 0 && log_n > 0) {
-        int layers[8];
-        int num_passes = smem_passes(log_n, ncols, layers);
-        int lm = 0;
-        for (int pass = 0; pass < num_passes; pass++) {
-            int K = layers[pass];
-            lm += K;
-            // runs of up to 8 elements, limited by the distance of a group's
-            // elements and by 64 KiB of shared memory
-            int log_g = pass == 0 ? 0 : 3;
-            if (log_g > lm - K) log_g = lm - K;
-            while (K + log_g > 13) log_g--;
-            switch (K) {
-            case 1: ntt_dit_smem<1, 0>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
-            case 2: ntt_dit_smem<2, 0>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
-            case 3: ntt_dit_smem<3, 0>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
-            case 4: ntt_dit_smem<4, 0>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
-            case 5: ntt_dit_smem<5, 0>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
-            case 6: ntt_dit_smem<6, 0>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
-            case 7: ntt_dit_smem<4, 3>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
-            case 8: ntt_dit_smem<4, 4>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
-            case 9: ntt_dit_smem<5, 4>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
-            case 10: ntt_dit_smem<5, 5>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
-            case 11: ntt_dit_smem<6, 5>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
-            default: ntt_dit_smem<6, 6>(src, data, ncols, log_n, lm, log_g, tw, lo, hi); break;
+        const NttPlan plan = ntt_plan(log_n, ncols);
+        int group_index = 0;
+        for (u64 first = 0; first < ncols; first += plan.columns_per_group, group_index++) {
+            const u64 group_ncols = ncols - first < plan.columns_per_group
+                                        ? ncols - first
+                                        : plan.columns_per_group;
+            const cudaStream_t stream =
+                plan.num_streams > 1 ? ntt_stream(group_index % plan.num_streams) : 0;
+            const u64 *group_src = src + (first << log_n);
+            u64 *group_data = data + (first << log_n);
+            int lm = 0;
+            for (int pass = 0; pass < plan.num_passes; pass++) {
+                lm += plan.layers[pass];
+                ntt_dit_layers(plan.layers[pass], group_src, group_data, group_ncols, log_n, lm,
+                               plan.log_g[pass], tw, stream);
+                group_src = group_data;
             }
-            src = data;
-            lo = nullptr;
         }
+        CHK(cudaGetLastError());
         CHK(cudaDeviceSynchronize());
         return;
     }
@@ -1381,38 +1510,23 @@ void gpu_ntt_dit(const u64 *src, u64 *data, u64 ncols, int log_n, const u64 *tw,
     CHK(cudaDeviceSynchronize());
 }
 
-static void ntt_dit_later_passes(u64 *data, u64 ncols, int log_n, const u64 *tw, const int *layers,
-                                 int num_passes) {
-    int lm = layers[0];
-    for (int pass = 1; pass < num_passes; pass++) {
-        int K = layers[pass];
-        lm += K;
-        int log_g = 3;
-        if (log_g > lm - K) log_g = lm - K;
-        while (K + log_g > 13) log_g--;
-        switch (K) {
-        case 1: ntt_dit_smem<1, 0>(data, data, ncols, log_n, lm, log_g, tw, nullptr, nullptr); break;
-        case 2: ntt_dit_smem<2, 0>(data, data, ncols, log_n, lm, log_g, tw, nullptr, nullptr); break;
-        case 3: ntt_dit_smem<3, 0>(data, data, ncols, log_n, lm, log_g, tw, nullptr, nullptr); break;
-        case 4: ntt_dit_smem<4, 0>(data, data, ncols, log_n, lm, log_g, tw, nullptr, nullptr); break;
-        case 5: ntt_dit_smem<5, 0>(data, data, ncols, log_n, lm, log_g, tw, nullptr, nullptr); break;
-        case 6: ntt_dit_smem<6, 0>(data, data, ncols, log_n, lm, log_g, tw, nullptr, nullptr); break;
-        case 7: ntt_dit_smem<4, 3>(data, data, ncols, log_n, lm, log_g, tw, nullptr, nullptr); break;
-        case 8: ntt_dit_smem<4, 4>(data, data, ncols, log_n, lm, log_g, tw, nullptr, nullptr); break;
-        case 9: ntt_dit_smem<5, 4>(data, data, ncols, log_n, lm, log_g, tw, nullptr, nullptr); break;
-        case 10: ntt_dit_smem<5, 5>(data, data, ncols, log_n, lm, log_g, tw, nullptr, nullptr); break;
-        case 11: ntt_dit_smem<6, 5>(data, data, ncols, log_n, lm, log_g, tw, nullptr, nullptr); break;
-        default: ntt_dit_smem<6, 6>(data, data, ncols, log_n, lm, log_g, tw, nullptr, nullptr); break;
-        }
+static void ntt_dit_later_passes(u64 *data, u64 ncols, int log_n, const u64 *tw,
+                                 const NttPlan &plan) {
+    int lm = plan.layers[0];
+    for (int pass = 1; pass < plan.num_passes; pass++) {
+        lm += plan.layers[pass];
+        ntt_dit_layers(plan.layers[pass], data, data, ncols, log_n, lm, plan.log_g[pass], tw, 0);
     }
 }
 // Whether evaluating on two cosets with a common first pass is faster than
 // doing so one after the other: with a long first pass, it is not.
 int gpu_ntt_dit_twice_pays(u64 ncols, int log_n) {
     if (log_n == 0) return 0;
-    int layers[8];
-    smem_passes(log_n, ncols, layers);
-    return layers[0] <= 11;
+    const NttPlan plan = ntt_plan(log_n, ncols);
+    // Neither is it when the columns are transformed within the cache: the
+    // one read it saves is from memory, but three columns at a time do not
+    // leave room in the cache for a second group.
+    return plan.columns_per_group >= ncols && plan.layers[0] <= 11;
 }
 // Like two calls of `gpu_ntt_dit` in its shared-memory mode, for two
 // cosets, whose scaled twiddle factors are `tw_a` and `tw_b`: the first pass
@@ -1424,14 +1538,14 @@ void gpu_ntt_dit_twice(const u64 *src, u64 *data_a, u64 *data_b, u64 ncols, int 
                        const u64 *rand_first, const u64 *rand_ncols, const u64 *rand_len,
                        u64 delta) {
     if (log_n == 0) abort();
-    int layers[8];
-    int num_passes = smem_passes(log_n, ncols, layers);
+    const NttPlan plan = ntt_plan(log_n, ncols);
+    if (plan.log_g[0] != 0) abort();
     RandomizerRun run_0{rand[0], rand_first[0], rand_ncols[0], rand_len[0]};
     RandomizerRun run_1{rand[1], rand_first[1], rand_ncols[1], rand_len[1]};
 #define FIRST_PASS_TWICE(RA, RB) \
     ntt_dit_first_pass_twice<RA, RB>(src, data_a, data_b, ncols, log_n, tw_a, tw_b, run_0, \
                                      run_1, delta)
-    switch (layers[0]) {
+    switch (plan.layers[0]) {
     case 1: FIRST_PASS_TWICE(1, 0); break;
     case 2: FIRST_PASS_TWICE(2, 0); break;
     case 3: FIRST_PASS_TWICE(3, 0); break;
@@ -1445,8 +1559,8 @@ void gpu_ntt_dit_twice(const u64 *src, u64 *data_a, u64 *data_b, u64 ncols, int 
     case 11: FIRST_PASS_TWICE(6, 5); break;
     default: FIRST_PASS_TWICE(6, 6); break;
     }
-    ntt_dit_later_passes(data_a, ncols, log_n, tw_a, layers, num_passes);
-    ntt_dit_later_passes(data_b, ncols, log_n, tw_b, layers, num_passes);
+    ntt_dit_later_passes(data_a, ncols, log_n, tw_a, plan);
+    ntt_dit_later_passes(data_b, ncols, log_n, tw_b, plan);
     CHK(cudaGetLastError());
     CHK(cudaDeviceSynchronize());
 }
@@ -1455,32 +1569,22 @@ void gpu_ntt_dit_twice(const u64 *src, u64 *data_a, u64 *data_b, u64 ncols, int 
 // twiddle factors of `gpu_scaled_twiddles` for the inverse generator.
 void gpu_ntt_dif(u64 *data, u64 ncols, int log_n, const u64 *tw, u64 scale) {
     if (log_n == 0) abort();
-    int layers[8];
-    int num_passes = smem_passes(log_n, ncols, layers);
-    // the layers are undone from the last to the first
-    int lm = log_n;
-    for (int pass = num_passes - 1; pass >= 0; pass--) {
-        int K = layers[pass];
-        int log_g = pass == 0 ? 0 : 3;
-        if (log_g > lm - K) log_g = lm - K;
-        while (K + log_g > 13) log_g--;
-        u64 pass_scale = pass == 0 ? scale : 0;
-        switch (K) {
-        case 1: ntt_dif_smem<1, 0>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
-        case 2: ntt_dif_smem<2, 0>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
-        case 3: ntt_dif_smem<3, 0>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
-        case 4: ntt_dif_smem<4, 0>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
-        case 5: ntt_dif_smem<5, 0>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
-        case 6: ntt_dif_smem<6, 0>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
-        case 7: ntt_dif_smem<4, 3>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
-        case 8: ntt_dif_smem<4, 4>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
-        case 9: ntt_dif_smem<5, 4>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
-        case 10: ntt_dif_smem<5, 5>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
-        case 11: ntt_dif_smem<6, 5>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
-        default: ntt_dif_smem<6, 6>(data, ncols, log_n, lm, log_g, tw, pass_scale); break;
+    const NttPlan plan = ntt_plan(log_n, ncols);
+    int group_index = 0;
+    for (u64 first = 0; first < ncols; first += plan.columns_per_group, group_index++) {
+        const u64 group_ncols =
+            ncols - first < plan.columns_per_group ? ncols - first : plan.columns_per_group;
+        const cudaStream_t stream =
+            plan.num_streams > 1 ? ntt_stream(group_index % plan.num_streams) : 0;
+        // the layers are undone from the last to the first
+        int lm = log_n;
+        for (int pass = plan.num_passes - 1; pass >= 0; pass--) {
+            ntt_dif_layers(plan.layers[pass], data + (first << log_n), group_ncols, log_n, lm,
+                           plan.log_g[pass], tw, pass == 0 ? scale : 0, stream);
+            lm -= plan.layers[pass];
         }
-        lm -= K;
     }
+    CHK(cudaGetLastError());
     CHK(cudaDeviceSynchronize());
 }
 void gpu_add_randomizers(u64 *coefs, int log_n, u64 col_first, u64 ncols, u64 len, const u64 *rand,
