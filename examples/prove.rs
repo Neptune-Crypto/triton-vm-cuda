@@ -27,7 +27,8 @@ fn main() {
     let program = Program::from_code(&code).unwrap();
     // The GPU starts while the program runs, unless that is not wanted.
     if !args.iter().any(|arg| arg == "--cold") {
-        triton_vm_cuda::device::warm_up();
+        // Its memory is reserved, too: however much the proof will need.
+        drop(triton_vm_cuda::device::prewarm(usize::MAX));
     }
     let start = Instant::now();
     let t = Instant::now();

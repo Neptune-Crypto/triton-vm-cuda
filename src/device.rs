@@ -118,7 +118,13 @@ pub fn prewarm(len: usize) -> std::thread::JoinHandle<()> {
                 &[(0, len)] => len,
                 _ => return,
             };
-            if existing_len >= len {
+            // Neither is it replaced by one that could not be longer anyway.
+            // SAFETY: no preconditions.
+            let free_bytes = unsafe { ffi::gpu_free_bytes() as usize } + 8 * existing_len;
+            let free_bytes = free_bytes.min(memory_limit().unwrap_or(usize::MAX));
+            let max_len = free_bytes.saturating_sub(ARENA_MARGIN) / 8;
+            const SLACK: usize = 1 << 24;
+            if existing_len >= len || existing_len + SLACK >= max_len {
                 return;
             }
             // SAFETY: allocated by `gpu_alloc`, freed once; nothing uses it.
