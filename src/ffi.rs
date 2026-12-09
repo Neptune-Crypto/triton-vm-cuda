@@ -36,6 +36,22 @@ unsafe extern "C" {
         max_radix: i32,
     );
     pub fn gpu_ntt_dif(data: *mut u64, ncols: u64, log_n: i32, tw: *const u64, scale: u64);
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_ntt_dit_twice(
+        src: *const u64,
+        data_a: *mut u64,
+        data_b: *mut u64,
+        ncols: u64,
+        log_n: i32,
+        tw_a: *const u64,
+        tw_b: *const u64,
+        rand: *const *const u64,
+        rand_first: *const u64,
+        rand_ncols: *const u64,
+        rand_len: *const u64,
+        delta: u64,
+    );
+    pub fn gpu_ntt_dit_twice_pays(ncols: u64, log_n: i32) -> i32;
     pub fn gpu_add_randomizers(
         coefs: *mut u64,
         log_n: i32,

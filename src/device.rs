@@ -1296,6 +1296,68 @@ where
         self.add_randomizers(-zerofier, context);
     }
 
+    /// Whether [`Self::evaluate_on_two_cosets`] is possible and faster than
+    /// evaluating on one coset after the other.
+    pub fn evaluates_on_two_cosets(&self, context: &Context) -> bool {
+        // SAFETY: no preconditions.
+        let pays = unsafe {
+            ffi::gpu_ntt_dit_twice_pays(self.num_base_columns as u64, context.log_n as i32)
+        };
+        ntt_radix() == 0 && pays != 0 && self.randomizers.len() <= 2
+    }
+
+    /// Like [`Self::evaluate_on_coset`], for two cosets at once, which reads
+    /// the interpolants only once.
+    pub fn evaluate_on_two_cosets(
+        &self,
+        offsets: [BFieldElement; 2],
+        context: &Context,
+        work: [&Buf; 2],
+    ) {
+        let n = context.n();
+        assert!(self.evaluates_on_two_cosets(context));
+        assert!(
+            work.iter()
+                .all(|work| work.len() >= self.num_base_columns * n)
+        );
+        let scalings =
+            offsets.map(|offset| CosetScaling::new(offset, context.log_n, &context.twiddles));
+        let zerofiers = offsets.map(|offset| offset.mod_pow_u64(n as u64) - bfe!(1));
+
+        // See `evaluate_on_coset`. The interpolants get the randomizers for
+        // the first coset; for the second coset, the difference is added to
+        // what is read.
+        let mut runs = [(std::ptr::null(), 0, 0, 0); 2];
+        for (run, (first, num_columns, len, coefficients)) in runs.iter_mut().zip(&self.randomizers)
+        {
+            *run = (
+                coefficients.as_ptr().cast_const(),
+                *first as u64,
+                *num_columns as u64,
+                *len as u64,
+            );
+        }
+        self.add_randomizers(zerofiers[0], context);
+        // SAFETY: the buffers have the lengths the kernel assumes.
+        unsafe {
+            ffi::gpu_ntt_dit_twice(
+                self.coefficients.as_ptr(),
+                work[0].as_ptr(),
+                work[1].as_ptr(),
+                self.num_base_columns as u64,
+                context.log_n as i32,
+                scalings[0].twiddles(&context.twiddles),
+                scalings[1].twiddles(&context.twiddles),
+                runs.map(|run| run.0).as_ptr(),
+                runs.map(|run| run.1).as_ptr(),
+                runs.map(|run| run.2).as_ptr(),
+                runs.map(|run| run.3).as_ptr(),
+                (zerofiers[1] - zerofiers[0]).raw_u64(),
+            );
+        }
+        self.add_randomizers(-zerofiers[0], context);
+    }
+
     /// The number of base field elements per element of the table.
     const WIDTH: usize = size_of::<T::Field>() / size_of::<BFieldElement>();
 
@@ -1681,17 +1743,10 @@ where
             .filter(|&&offset| !self.coset_is_cached(offset))
             .map(|&offset| (offset, Buf::new(self.coset_len(context))))
             .collect::<Vec<_>>();
-        for coset_index in 0..num_cosets {
-            let offset =
-                fri_domain.offset() * fri_domain.generator().mod_pow_u64(coset_index as u64);
-            profiler!(start "LDE");
-            if let Some(position) = buffers_to_cache.iter().position(|(o, _)| *o == offset) {
-                let (_, values) = buffers_to_cache.swap_remove(position);
-                self.evaluate_on_coset(offset, context, &values);
-                self.cached_cosets.push((offset, values));
-            }
-            let values = self.coset(offset, context, work);
-            profiler!(stop "LDE");
+        let coset_offset = |coset_index: usize| {
+            fri_domain.offset() * fri_domain.generator().mod_pow_u64(coset_index as u64)
+        };
+        let hash_rows = |values: *const u64, coset_index: usize| {
             profiler!(start "hash rows");
             // SAFETY: the buffers have the lengths the kernel assumes.
             unsafe {
@@ -1706,6 +1761,53 @@ where
                 );
             }
             profiler!(stop "hash rows");
+        };
+
+        // Evaluating on two cosets at once is faster than on one after the
+        // other. It takes two buffers: a coset whose values are kept is
+        // paired with one whose values are not.
+        let (mut kept, mut others): (Vec<_>, Vec<_>) = (0..num_cosets)
+            .partition(|&i| buffers_to_cache.iter().any(|(o, _)| *o == coset_offset(i)));
+        let evaluates_on_two_cosets = self.evaluates_on_two_cosets(context);
+        while let Some(coset_index) = kept.pop().or_else(|| others.pop()) {
+            let offset = coset_offset(coset_index);
+            let buffer_to_cache = buffers_to_cache
+                .iter()
+                .position(|(o, _)| *o == offset)
+                .map(|position| buffers_to_cache.swap_remove(position).1);
+            let other_coset_index = match buffer_to_cache {
+                Some(_) if evaluates_on_two_cosets => others
+                    .iter()
+                    .position(|&i| !self.coset_is_cached(coset_offset(i)))
+                    .map(|position| others.swap_remove(position)),
+                _ => None,
+            };
+
+            profiler!(start "LDE");
+            if let Some(values) = buffer_to_cache {
+                if let Some(other_coset_index) = other_coset_index {
+                    let other_offset = coset_offset(other_coset_index);
+                    let other_values =
+                        work.get_or_insert_with(|| Buf::new(self.coset_len(context)));
+                    self.evaluate_on_two_cosets(
+                        [offset, other_offset],
+                        context,
+                        [&values, other_values],
+                    );
+                } else {
+                    self.evaluate_on_coset(offset, context, &values);
+                }
+                self.cached_cosets.push((offset, values));
+            }
+            profiler!(stop "LDE");
+            if let Some(other_coset_index) = other_coset_index {
+                let other_values = work.as_ref().expect("values must exist").as_ptr();
+                hash_rows(other_values, other_coset_index);
+            }
+            profiler!(start "LDE");
+            let values = self.coset(offset, context, work);
+            profiler!(stop "LDE");
+            hash_rows(values, coset_index);
         }
 
         profiler!(start "Merkle tree");

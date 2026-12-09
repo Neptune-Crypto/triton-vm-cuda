@@ -75,6 +75,71 @@ fn main() {
             times.push(start.elapsed().as_secs_f64() * 1e3);
         }
     }
+    if mode == "twice" {
+        // two cosets per repetition: one after the other, and with a
+        // common first pass
+        assert!(num_buffers >= 4);
+        let other_twiddles = Buf::new(n);
+        let (mut separate_times, mut common_times) = (vec![], vec![]);
+        for rep in 0..reps {
+            let offset_a = BFieldElement::generator().mod_pow_u64(rep as u64 + 1);
+            let offset_b = BFieldElement::generator().mod_pow_u64(rep as u64 + 1001);
+            // SAFETY: the buffers have the lengths the kernels assume.
+            unsafe {
+                let (tw_a, tw_b) = (scaled_twiddles.as_ptr(), other_twiddles.as_ptr());
+                gpu_scaled_twiddles(tw_a, log_n as i32, twiddles.as_ptr(), offset_a.raw_u64());
+                gpu_scaled_twiddles(tw_b, log_n as i32, twiddles.as_ptr(), offset_b.raw_u64());
+                let start = Instant::now();
+                for (tw, buffer) in [(tw_a, &buffers[0]), (tw_b, &buffers[1])] {
+                    gpu_ntt_dit(
+                        source.as_ptr(),
+                        buffer.as_ptr(),
+                        ncols as u64,
+                        log_n as i32,
+                        tw,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        0,
+                    );
+                }
+                separate_times.push(start.elapsed().as_secs_f64() * 1e3);
+                let start = Instant::now();
+                gpu_ntt_dit_twice(
+                    source.as_ptr(),
+                    buffers[2].as_ptr(),
+                    buffers[3].as_ptr(),
+                    ncols as u64,
+                    log_n as i32,
+                    tw_a,
+                    tw_b,
+                    [std::ptr::null(); 2].as_ptr(),
+                    [0; 2].as_ptr(),
+                    [0; 2].as_ptr(),
+                    [0; 2].as_ptr(),
+                    0,
+                );
+                common_times.push(start.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        let download = |buffer: &Buf| {
+            let mut values = vec![BFieldElement::new(0); n * ncols];
+            buffer.download(&mut values);
+            values
+        };
+        let is_same = download(&buffers[0]) == download(&buffers[2])
+            && download(&buffers[1]) == download(&buffers[3]);
+        separate_times.sort_by(f64::total_cmp);
+        common_times.sort_by(f64::total_cmp);
+        println!(
+            "two cosets: separately median {:.2} ms, with a common first pass median {:.2} ms; \
+             values are {}",
+            separate_times[reps / 2],
+            common_times[reps / 2],
+            if is_same { "the same" } else { "DIFFERENT" },
+        );
+        return;
+    }
+
     let mut digests = vec![BFieldElement::new(0); 5 * n];
     leafs.download(&mut digests);
     let checksum = digests

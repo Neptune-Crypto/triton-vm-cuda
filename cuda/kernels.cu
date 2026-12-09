@@ -1051,6 +1051,91 @@ static void ntt_dit_smem(const u64 *src, u64 *data, u64 ncols, int log_n, int lm
         src, data, ncols, log_n, lm, log_g, tw, lo, hi);
 }
 
+// The first pass of `k_ntt_dit_smem`, for two cosets at once: the
+// coefficients are read once. The first K = RA + RB layers work on runs of
+// 2^K neighboring elements.
+//
+// The coefficients may include a multiple of the trace randomizers, see
+// `k_add_randomizers`, that only suits the first coset. For the second
+// coset, `delta` times the randomizers is added; they come in up to two
+// runs of columns.
+struct RandomizerRun {
+    // the coefficients of the run's columns, one column after the other
+    const u64 *coefficients;
+    // the first column, the number of columns, and the number of
+    // coefficients per column
+    u64 first, ncols, len;
+};
+template <int RA, int RB>
+__global__ void k_ntt_dit_first_pass_twice(const u64 *src, u64 *data_a, u64 *data_b, int log_n,
+                                           const u64 *tw_a, const u64 *tw_b, RandomizerRun run_0,
+                                           RandomizerRun run_1, u64 delta) {
+    extern __shared__ u64 sm[];
+    const int K = RA + RB;
+    const int total = 1 << K;
+    const u64 first = (u64)blockIdx.x << K;
+    const u64 col = first >> log_n;
+    const u64 run = (first & ((1ull << log_n) - 1)) >> K;
+    // The coefficients are in bit-reversed order: element `e` of this run is
+    // the coefficient with index `run_first + rev(e) · 2^(log_n-K)`.
+    const u64 run_first = log_n > K ? __brevll(run) >> (64 - (log_n - K)) : 0;
+    const RandomizerRun randomizers =
+        col >= run_0.first && col < run_0.first + run_0.ncols ? run_0 : run_1;
+    const bool has_randomizers = randomizers.len > run_first && col >= randomizers.first &&
+                                 col < randomizers.first + randomizers.ncols;
+    for (int e = threadIdx.x; e < total; e += blockDim.x) {
+        u64 value = src[first + e];
+        sm[e] = value;
+        if (has_randomizers) {
+            u64 i = run_first + ((u64)(__brev((u32)e) >> (32 - K)) << (log_n - K));
+            if (i < randomizers.len) {
+                u64 t = (col - randomizers.first) * randomizers.len + i;
+                value = fadd(value, mont_mul(randomizers.coefficients[t], delta));
+            }
+        }
+        sm[total + e] = value;
+    }
+    __syncthreads();
+    const int tasks_a = total >> RA;
+    for (int task = threadIdx.x; task < 2 * tasks_a; task += blockDim.x) {
+        bool second = task >= tasks_a;
+        smem_stage<RA>(sm + (second ? total : 0), second ? task - tasks_a : task, 0, K, 0, 1, 0,
+                       log_n, K, second ? tw_b : tw_a);
+    }
+    __syncthreads();
+    if (RB > 0) {
+        const int tasks_b = total >> RB;
+        for (int task = threadIdx.x; task < 2 * tasks_b; task += blockDim.x) {
+            bool second = task >= tasks_b;
+            smem_stage<RB>(sm + (second ? total : 0), second ? task - tasks_b : task, RA, K, 0, 1,
+                           0, log_n, K, second ? tw_b : tw_a);
+        }
+        __syncthreads();
+    }
+    for (int e = threadIdx.x; e < total; e += blockDim.x) {
+        data_a[first + e] = sm[e];
+        data_b[first + e] = sm[total + e];
+    }
+}
+
+template <int RA, int RB>
+static void ntt_dit_first_pass_twice(const u64 *src, u64 *data_a, u64 *data_b, u64 ncols,
+                                     int log_n, const u64 *tw_a, const u64 *tw_b,
+                                     RandomizerRun run_0, RandomizerRun run_1, u64 delta) {
+    static bool attribute_is_set = false;
+    if (!attribute_is_set) {
+        CHK(cudaFuncSetAttribute(k_ntt_dit_first_pass_twice<RA, RB>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, 64 << 10));
+        attribute_is_set = true;
+    }
+    int total = 1 << (RA + RB);
+    int tasks = 2 * (total >> (RB > 0 && RB < RA ? RB : RA));
+    unsigned threads = tasks >= 256 ? 256 : tasks >= 64 ? 64 : 32;
+    u64 blocks = ncols * ((1ull << log_n) >> (RA + RB));
+    k_ntt_dit_first_pass_twice<RA, RB><<<(unsigned)blocks, threads, (size_t)total * 16>>>(
+        src, data_a, data_b, log_n, tw_a, tw_b, run_0, run_1, delta);
+}
+
 // The inverse direction of `smem_stage`: R layers of a decimation-in-frequency
 // transform, from local layer `la + R - 1` down to `la`.
 template <int R>
@@ -1293,6 +1378,76 @@ void gpu_ntt_dit(const u64 *src, u64 *data, u64 ncols, int log_n, const u64 *tw,
         src = data;
         lo = nullptr;
     }
+    CHK(cudaDeviceSynchronize());
+}
+
+static void ntt_dit_later_passes(u64 *data, u64 ncols, int log_n, const u64 *tw, const int *layers,
+                                 int num_passes) {
+    int lm = layers[0];
+    for (int pass = 1; pass < num_passes; pass++) {
+        int K = layers[pass];
+        lm += K;
+        int log_g = 3;
+        if (log_g > lm - K) log_g = lm - K;
+        while (K + log_g > 13) log_g--;
+        switch (K) {
+        case 1: ntt_dit_smem<1, 0>(data, data, ncols, log_n, lm, log_g, tw, nullptr, nullptr); break;
+        case 2: ntt_dit_smem<2, 0>(data, data, ncols, log_n, lm, log_g, tw, nullptr, nullptr); break;
+        case 3: ntt_dit_smem<3, 0>(data, data, ncols, log_n, lm, log_g, tw, nullptr, nullptr); break;
+        case 4: ntt_dit_smem<4, 0>(data, data, ncols, log_n, lm, log_g, tw, nullptr, nullptr); break;
+        case 5: ntt_dit_smem<5, 0>(data, data, ncols, log_n, lm, log_g, tw, nullptr, nullptr); break;
+        case 6: ntt_dit_smem<6, 0>(data, data, ncols, log_n, lm, log_g, tw, nullptr, nullptr); break;
+        case 7: ntt_dit_smem<4, 3>(data, data, ncols, log_n, lm, log_g, tw, nullptr, nullptr); break;
+        case 8: ntt_dit_smem<4, 4>(data, data, ncols, log_n, lm, log_g, tw, nullptr, nullptr); break;
+        case 9: ntt_dit_smem<5, 4>(data, data, ncols, log_n, lm, log_g, tw, nullptr, nullptr); break;
+        case 10: ntt_dit_smem<5, 5>(data, data, ncols, log_n, lm, log_g, tw, nullptr, nullptr); break;
+        case 11: ntt_dit_smem<6, 5>(data, data, ncols, log_n, lm, log_g, tw, nullptr, nullptr); break;
+        default: ntt_dit_smem<6, 6>(data, data, ncols, log_n, lm, log_g, tw, nullptr, nullptr); break;
+        }
+    }
+}
+// Whether evaluating on two cosets with a common first pass is faster than
+// doing so one after the other: with a long first pass, it is not.
+int gpu_ntt_dit_twice_pays(u64 ncols, int log_n) {
+    if (log_n == 0) return 0;
+    int layers[8];
+    smem_passes(log_n, ncols, layers);
+    return layers[0] <= 11;
+}
+// Like two calls of `gpu_ntt_dit` in its shared-memory mode, for two
+// cosets, whose scaled twiddle factors are `tw_a` and `tw_b`: the first pass
+// reads the coefficients once for both. `rand`, `rand_first`, `rand_ncols`
+// and `rand_len` describe two runs of trace randomizers, see
+// `k_ntt_dit_first_pass_twice`.
+void gpu_ntt_dit_twice(const u64 *src, u64 *data_a, u64 *data_b, u64 ncols, int log_n,
+                       const u64 *tw_a, const u64 *tw_b, const u64 *const *rand,
+                       const u64 *rand_first, const u64 *rand_ncols, const u64 *rand_len,
+                       u64 delta) {
+    if (log_n == 0) abort();
+    int layers[8];
+    int num_passes = smem_passes(log_n, ncols, layers);
+    RandomizerRun run_0{rand[0], rand_first[0], rand_ncols[0], rand_len[0]};
+    RandomizerRun run_1{rand[1], rand_first[1], rand_ncols[1], rand_len[1]};
+#define FIRST_PASS_TWICE(RA, RB) \
+    ntt_dit_first_pass_twice<RA, RB>(src, data_a, data_b, ncols, log_n, tw_a, tw_b, run_0, \
+                                     run_1, delta)
+    switch (layers[0]) {
+    case 1: FIRST_PASS_TWICE(1, 0); break;
+    case 2: FIRST_PASS_TWICE(2, 0); break;
+    case 3: FIRST_PASS_TWICE(3, 0); break;
+    case 4: FIRST_PASS_TWICE(4, 0); break;
+    case 5: FIRST_PASS_TWICE(5, 0); break;
+    case 6: FIRST_PASS_TWICE(6, 0); break;
+    case 7: FIRST_PASS_TWICE(4, 3); break;
+    case 8: FIRST_PASS_TWICE(4, 4); break;
+    case 9: FIRST_PASS_TWICE(5, 4); break;
+    case 10: FIRST_PASS_TWICE(5, 5); break;
+    case 11: FIRST_PASS_TWICE(6, 5); break;
+    default: FIRST_PASS_TWICE(6, 6); break;
+    }
+    ntt_dit_later_passes(data_a, ncols, log_n, tw_a, layers, num_passes);
+    ntt_dit_later_passes(data_b, ncols, log_n, tw_b, layers, num_passes);
+    CHK(cudaGetLastError());
     CHK(cudaDeviceSynchronize());
 }
 // The inverse of `gpu_ntt_dit` in its shared-memory mode: values in natural
