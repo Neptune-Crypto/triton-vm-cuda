@@ -105,8 +105,10 @@ The socket is `$XDG_RUNTIME_DIR/triton-vm-cuda-prover.sock` unless given as argu
 its owner can connect. A client sends the program, its input and non-determinism; the prover
 runs the program and answers with the claim and its proof. See `src/service.rs` for the
 protocol and `triton_vm_cuda::service::prove` for a client. While it runs, the prover keeps all
-of the GPU's free memory. If the GPU fails, the prover aborts; it is meant to be restarted by
-whatever supervises it.
+of the GPU's free memory, and expects to have the GPU to itself: if another program takes
+GPU memory during a proof, such as a second prover that was started before this one listened,
+the proof can run out of memory. If the GPU fails, the prover aborts; it is meant to be
+restarted by whatever supervises it. Start it before whoever asks it for proofs.
 
 ### With neptune-core
 
