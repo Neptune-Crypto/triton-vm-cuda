@@ -197,8 +197,20 @@ pub fn quotient_segments(
         .collect::<Vec<_>>();
     let (mut rows_main, mut rows_aux) = (vec![], vec![]);
     if !short_domains.is_empty() {
-        rows_main = gpu_main_table.rows_on_short_domains(&short_domains, context);
-        rows_aux = gpu_aux_table.rows_on_short_domains(&short_domains, context);
+        // While the CPU does its part of that, the GPU goes ahead with what
+        // does not depend on the rows.
+        let main = gpu_main_table.rows_on_short_domains_later(&short_domains, context);
+        let aux = gpu_aux_table.rows_on_short_domains_later(&short_domains, context);
+        (rows_main, rows_aux) = std::thread::scope(|scope| {
+            let (main, aux) = (scope.spawn(main), scope.spawn(aux));
+            if let Some(derivation) = &derivation {
+                derivation.interpolate(&offsets, context, domains.trace);
+            }
+            let no_panic = "evaluating on short domains must not panic";
+            (main.join().expect(no_panic), aux.join().expect(no_panic))
+        });
+    } else if let Some(derivation) = &derivation {
+        derivation.interpolate(&offsets, context, domains.trace);
     }
     let overflow = domains.quotient_overflow.map(|overflow_domain| {
         profiler!(start "AIR");
@@ -515,6 +527,48 @@ impl Derivation {
             .with_offset(last_offset)
     }
 
+    /// Turns the classes' values on the cosets they were evaluated on into
+    /// coefficients: what the doc of [`Self`] calls `g_k`. To be called once,
+    /// before [`Self::derive`].
+    fn interpolate(
+        &self,
+        offsets: &[BFieldElement],
+        context: &Context,
+        trace_domain: ArithmeticDomain,
+    ) {
+        let n = self.n;
+        let log_n = context.log_n;
+        let inverse_generator = trace_domain.generator().inverse();
+        let inverse_twiddles = Buf::powers(inverse_generator, (n / 2).max(1));
+        let scaled_twiddles = Buf::new(n);
+        let len_inverse = bfe!(n as u64).inverse();
+        for (k, &offset) in offsets.iter().enumerate().take(self.class_values.len()) {
+            // The inverse transform also undoes the coset's offset.
+            // SAFETY: the buffers have the lengths the kernel assumes.
+            unsafe {
+                ffi::gpu_scaled_twiddles(
+                    scaled_twiddles.as_ptr(),
+                    log_n as i32,
+                    inverse_twiddles.as_ptr(),
+                    offset.inverse().raw_u64(),
+                );
+            }
+            // the classes that were evaluated on coset `k`
+            for values in &self.class_values[k..] {
+                // SAFETY: the buffers have the lengths the kernel assumes.
+                unsafe {
+                    ffi::gpu_ntt_dif(
+                        values.as_ptr().add(k * 3 * n),
+                        3,
+                        log_n as i32,
+                        scaled_twiddles.as_ptr(),
+                        len_inverse.raw_u64(),
+                    );
+                }
+            }
+        }
+    }
+
     /// Adds the classes' parts of the quotient on the cosets they were not
     /// evaluated on to the quotient's values, given the tables' rows in the
     /// points of the sample domain, the rows that follow those, and what the
@@ -594,10 +648,7 @@ impl Derivation {
                 .collect::<Vec<_>>()
         });
 
-        // The twiddle factors of the transforms to and from the cosets. An
-        // inverse transform also undoes the coset's offset.
-        let inverse_generator = trace_domain.generator().inverse();
-        let inverse_twiddles = Buf::powers(inverse_generator, (n / 2).max(1));
+        // the twiddle factors of the transform to a coset
         let scaled_twiddles = |twiddles: *const u64, offset: BFieldElement| {
             let scaled_twiddles = Buf::new(n);
             // SAFETY: the buffers have the lengths the kernel assumes.
@@ -611,7 +662,6 @@ impl Derivation {
             }
             scaled_twiddles
         };
-        let len_inverse = bfe!(n as u64).inverse();
         let c = offsets
             .iter()
             .map(|offset| offset.mod_pow(n as u64))
@@ -648,21 +698,8 @@ impl Derivation {
             self.class_values.into_iter().zip(sample_values).enumerate()
         {
             // The class's part `f` of the quotient is known on the first `j`
-            // cosets: g_k for those.
+            // cosets.
             let j = class + 1;
-            for (k, &offset) in offsets[..j].iter().enumerate() {
-                let twiddles = scaled_twiddles(inverse_twiddles.as_ptr(), offset.inverse());
-                // SAFETY: the buffers have the lengths the kernel assumes.
-                unsafe {
-                    ffi::gpu_ntt_dif(
-                        values.as_ptr().add(k * 3 * n),
-                        3,
-                        log_n as i32,
-                        twiddles.as_ptr(),
-                        len_inverse.raw_u64(),
-                    );
-                }
-            }
 
             // The last coset comes first: it gives f_j.
             let mut high_coefficients = None;

@@ -1628,6 +1628,17 @@ where
         domains: &[ArithmeticDomain],
         context: &Context,
     ) -> Vec<Array2<T::Field>> {
+        self.rows_on_short_domains_later(domains, context)()
+    }
+
+    /// Like [`Self::rows_on_short_domains`], in two steps: the GPU's part of
+    /// the work is done when this returns, and what is returned does the
+    /// CPU's part, on any thread.
+    pub fn rows_on_short_domains_later<'a>(
+        &'a self,
+        domains: &[ArithmeticDomain],
+        context: &Context,
+    ) -> impl FnOnce() -> Vec<Array2<T::Field>> + Send + use<'a, T> {
         let n = context.n();
         let len = domains[0].len();
         assert!(domains.iter().all(|domain| domain.len() == len));
@@ -1714,44 +1725,55 @@ where
                 }
             }
         }
-        let is_long = |column: usize| {
-            self.long_randomizers
-                .as_ref()
-                .is_some_and(|(columns, _)| columns.contains(&column))
-        };
-        let no_randomizer = Polynomial::new(vec![]);
-
-        let rows = host_remainders
-            .chunks(self.num_base_columns * len)
-            .zip(domains)
-            .zip(&zerofiers)
-            .map(|((host_remainders, &domain), &zerofier)| {
-                let columns = host_remainders
-                    .par_chunks(width * len)
-                    .zip(&self.host_randomizers)
-                    .enumerate()
-                    .map(|(column, (base_remainders, randomizer))| {
-                        let mut remainder = vec![T::Field::from(bfe!(0)); len];
-                        let flat = flat_mut(&mut remainder);
-                        for (i, cell) in flat.iter_mut().enumerate() {
-                            *cell = base_remainders[(i % width) * len + i / width];
-                        }
-                        // a long randomizer is part of the remainder already
-                        let randomizer = if is_long(column) {
-                            &no_randomizer
-                        } else {
-                            randomizer
-                        };
-                        evaluate_randomized_interpolant_on_short_domain(
-                            &remainder, randomizer, zerofier, domain,
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                Array2::from_shape_fn([len, columns.len()], |(row, column)| columns[column][row])
-            })
-            .collect();
         profiler!(stop "randomizers and evaluation");
-        rows
+
+        let long_columns = self
+            .long_randomizers
+            .as_ref()
+            .map(|(columns, _)| columns.clone());
+        let host_randomizers = &self.host_randomizers[..];
+        let num_base_columns = self.num_base_columns;
+        let domains = domains.to_vec();
+        move || {
+            let is_long = |column: usize| {
+                long_columns
+                    .as_ref()
+                    .is_some_and(|columns| columns.contains(&column))
+            };
+            let no_randomizer = Polynomial::new(vec![]);
+
+            host_remainders
+                .chunks(num_base_columns * len)
+                .zip(&domains)
+                .zip(&zerofiers)
+                .map(|((host_remainders, &domain), &zerofier)| {
+                    let columns = host_remainders
+                        .par_chunks(width * len)
+                        .zip(host_randomizers)
+                        .enumerate()
+                        .map(|(column, (base_remainders, randomizer))| {
+                            let mut remainder = vec![T::Field::from(bfe!(0)); len];
+                            let flat = flat_mut(&mut remainder);
+                            for (i, cell) in flat.iter_mut().enumerate() {
+                                *cell = base_remainders[(i % width) * len + i / width];
+                            }
+                            // a long randomizer is part of the remainder already
+                            let randomizer = if is_long(column) {
+                                &no_randomizer
+                            } else {
+                                randomizer
+                            };
+                            evaluate_randomized_interpolant_on_short_domain(
+                                &remainder, randomizer, zerofier, domain,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    Array2::from_shape_fn([len, columns.len()], |(row, column)| {
+                        columns[column][row]
+                    })
+                })
+                .collect()
+        }
     }
 
     /// The rows of the table over the FRI domain with the given indices.
