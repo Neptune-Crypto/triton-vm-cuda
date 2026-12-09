@@ -48,29 +48,25 @@ fn assert_proof(claim: &Claim, output: &Output) {
 }
 
 #[test]
-fn short_executions_are_proven_on_the_gpu() {
+fn all_jobs_are_taken_if_no_padded_height_names_a_proxy() {
     let (claim, output) = run(2, None, "{}");
     assert_proof(&claim, &output);
-    let log = String::from_utf8_lossy(&output.stderr);
-    assert!(!log.contains("on the CPU"), "{log}");
+
+    let (claim, output) = run(2, None, r#"{"24":[["RAYON_NUM_THREADS","90"]]}"#);
+    assert_proof(&claim, &output);
 }
 
 #[test]
-fn a_job_can_ask_for_the_cpu() {
+fn jobs_are_taken_for_the_padded_heights_that_name_a_proxy() {
     // the execution's padded height is 2^8
-    let env_vars = r#"{"8":[["TVM_LDE_TRACE","no_cache"],["TVM_CUDA_PROVER","cpu"]]}"#;
+    let env_vars = r#"{"8":[["NEPTUNE_PROVER_PROXY","this-program"]],"24":[["A","b"]]}"#;
     let (claim, output) = run(5, None, env_vars);
     assert_proof(&claim, &output);
-    let log = String::from_utf8_lossy(&output.stderr);
-    assert!(log.contains("proving on the CPU"), "{log}");
-    assert!(log.contains("TVM_LDE_TRACE=no_cache"), "{log}");
 
-    // only that padded height is for the CPU
-    let env_vars = r#"{"9":[["TVM_CUDA_PROVER","cpu"]]}"#;
-    let (claim, output) = run(5, None, env_vars);
-    assert_proof(&claim, &output);
-    let log = String::from_utf8_lossy(&output.stderr);
-    assert!(!log.contains("on the CPU"), "{log}");
+    let env_vars = r#"{"9":[["NEPTUNE_PROVER_PROXY","this-program"]]}"#;
+    let (_, output) = run(5, None, env_vars);
+    assert_eq!(Some(3), output.status.code());
+    assert!(output.stdout.is_empty());
 }
 
 #[test]
