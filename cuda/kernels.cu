@@ -905,8 +905,10 @@ __global__ void k_weighted_sum_columns(const u64 *coefs, u64 ncols, u64 n, const
 // multiplication per block. All cosets are handled in one pass over the
 // coefficients.
 //
-// `hi[32·s + u]` is γ^(n/32) to the power of the bit-reversed `u` for coset
-// `s`; `tw` holds the powers of ω; the points are sorted by coset, and those
+// `twiddles[32·s + m/2 - 1 + i]` is the factor of butterfly `i` of the layer
+// with blocks of `m` elements of the small transform for coset `s`:
+// γ^(n/m)·ω_m^i, which takes care of the scaling by the powers of γ^(n/32),
+// as in `k_scaled_twiddles`; the points are sorted by coset, and those
 // of coset `s` are `starts[s]` to `starts[s + 1] - 1`; `weights[p][t]` is
 // point `p` to the power of the bit-reversed `t`; `residues[p]` is `k mod 32`
 // of point `p`.
@@ -920,7 +922,7 @@ __global__ void k_weighted_sum_columns(const u64 *coefs, u64 ncols, u64 n, const
 #define SPARSE_MAX_POINTS 128
 #define SPARSE_TILE_BLOCKS 128
 __global__ void k_sparse_eval(const u64 *coefs, u64 ncols, int log_n, int num_cosets,
-                              const u64 *hi, const u64 *tw, const u64 *weights,
+                              const u64 *twiddles, const u64 *weights,
                               const u32 *residues, const u32 *starts, int num_points,
                               u64 tiles_per_group, u64 num_groups, u64 *out) {
     const int R = 5;
@@ -944,15 +946,14 @@ __global__ void k_sparse_eval(const u64 *coefs, u64 ncols, int log_n, int num_co
                 int first = starts[coset], end = starts[coset + 1];
                 if (first == end) continue;
                 u64 v[1 << R];
-                for (int i = 0; i < (1 << R); i++)
-                    v[i] = mont_mul(coefficients[i], hi[(coset << R) + i]);
+                for (int i = 0; i < (1 << R); i++) v[i] = coefficients[i];
+                const u64 *coset_twiddles = twiddles + (coset << R);
                 for (int l = 0; l < R; l++) {
                     int L = 2 << l, half = L >> 1;
-                    int shift = log_n - (l + 1);
                     for (int s = 0; s < (1 << R); s += L) {
                         for (int i = 0; i < half; i++) {
                             u64 u = v[s + i];
-                            u64 w = mont_mul(v[s + i + half], tw[(u64)i << shift]);
+                            u64 w = mont_mul(v[s + i + half], coset_twiddles[half - 1 + i]);
                             v[s + i] = fadd(u, w);
                             v[s + i + half] = fsub(u, w);
                         }
@@ -1067,14 +1068,18 @@ static void ntt_dit_pass(const u64 *src, u64 *data, u64 ncols, int log_n, int lm
 // blocks of m elements multiply by offset^(n/m) · ω_m^k for k < m/2, where
 // the unscaled transform multiplies by ω_m^k. The layer's factors start at
 // index m/2 - 1; `tw[i]` is ω_n^i.
-__global__ void k_scaled_twiddles(u64 *out, int log_n, const u64 *tw, u64 offset) {
+//
+// `scales.of_layer[l]` is offset^(n / 2^(l+1)).
+struct LayerScales {
+    u64 of_layer[64];
+};
+__global__ void k_scaled_twiddles(u64 *out, int log_n, const u64 *tw, LayerScales scales) {
     u64 e = (u64)blockIdx.x * blockDim.x + threadIdx.x;
     u64 n = 1ull << log_n;
     if (e + 1 >= n) return;
     int layer = 63 - __clzll(e + 1);
     u64 k = e + 1 - (1ull << layer);
-    u64 scale = fpow(offset, n >> (layer + 1));
-    out[e] = mont_mul(scale, tw[k << (log_n - layer - 1)]);
+    out[e] = mont_mul(scales.of_layer[layer], tw[k << (log_n - layer - 1)]);
 }
 
 // R layers of the shared-memory NTT, from local layer `la` on, for one set of
@@ -1572,9 +1577,28 @@ void gpu_coset_scaling(u64 *lo, u64 *hi, int log_n, int max_radix, u64 offset) {
 }
 // Evaluations (natural order) of the polynomials with coefficients `src`
 // (bit-reversed order), on a coset if `lo` and `hi` are given, into `data`.
+// Montgomery multiplication on the host; see `mont_mul`.
+static u64 host_mont_mul(u64 a, u64 b) {
+    unsigned __int128 product = (unsigned __int128)a * b;
+    u64 lo = (u64)product, hi = (u64)(product >> 64);
+    u64 a1 = lo + (lo << 32);
+    u64 e = a1 < lo;
+    u64 b1 = a1 - (a1 >> 32) - e;
+    u64 r = hi - b1;
+    u64 c = hi < b1;
+    return r - 0xFFFFFFFFull * c;
+}
 void gpu_scaled_twiddles(u64 *out, int log_n, const u64 *tw, u64 offset) {
     if (log_n == 0) return;
-    k_scaled_twiddles<<<grid(1ull << log_n), 256>>>(out, log_n, tw, offset);
+    // The last layer's factors are scaled by the offset, and every layer
+    // before it by the square of what the layer after it is scaled by.
+    LayerScales scales;
+    u64 scale = offset;
+    for (int layer = log_n - 1; layer >= 0; layer--) {
+        scales.of_layer[layer] = scale;
+        scale = host_mont_mul(scale, scale);
+    }
+    k_scaled_twiddles<<<grid(1ull << log_n), 256>>>(out, log_n, tw, scales);
     CHK(cudaDeviceSynchronize());
 }
 // With a `max_radix` of 0, `tw` holds the scaled twiddle factors of
@@ -1880,13 +1904,13 @@ u64 gpu_sparse_eval_groups(int log_n) {
     u64 num_groups = num_tiles / sparse_tiles_per_group(log_n);
     return num_groups > 0 ? num_groups : 1;
 }
-void gpu_sparse_eval(const u64 *coefs, u64 ncols, int log_n, int num_cosets, const u64 *hi,
-                     const u64 *tw, const u64 *weights, const u32 *residues, const u32 *starts,
-                     int num_points, u64 *scratch, u64 *out) {
+void gpu_sparse_eval(const u64 *coefs, u64 ncols, int log_n, int num_cosets,
+                     const u64 *twiddles, const u64 *weights, const u32 *residues,
+                     const u32 *starts, int num_points, u64 *scratch, u64 *out) {
     if (num_points > SPARSE_MAX_POINTS || log_n < 5) abort();
     u64 num_groups = gpu_sparse_eval_groups(log_n);
     k_sparse_eval<<<(unsigned)(ncols * num_groups), SPARSE_TILE_BLOCKS>>>(
-        coefs, ncols, log_n, num_cosets, hi, tw, weights, residues, starts, num_points,
+        coefs, ncols, log_n, num_cosets, twiddles, weights, residues, starts, num_points,
         sparse_tiles_per_group(log_n), num_groups, scratch);
     CHK(cudaGetLastError());
     k_sum_chunks<<<grid(ncols * num_points), 256>>>(scratch, ncols,

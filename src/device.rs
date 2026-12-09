@@ -1225,20 +1225,31 @@ where
         let num_partial_sums = 128 * num_groups;
 
         // Point `i` of the domain is point `i / num_cosets` of coset
-        // `i % num_cosets`.
-        let hi = Buf::new(num_cosets << LOG_BLOCK_LEN);
-        for coset in 0..num_cosets {
-            let offset = domain.offset() * domain.generator().mod_pow_u64(coset as u64);
-            // SAFETY: the buffer has the length the kernel assumes.
-            unsafe {
-                ffi::gpu_powers_bitrev(
-                    hi.as_ptr().add(coset << LOG_BLOCK_LEN),
-                    LOG_BLOCK_LEN as i32,
-                    log_num_blocks as i32,
-                    offset.raw_u64(),
-                );
-            }
-        }
+        // `i % num_cosets`. The twiddle factors of the kernel's small
+        // transforms, per coset: see `k_sparse_eval`.
+        let block_len = 1 << LOG_BLOCK_LEN;
+        let block_generator = BFieldElement::primitive_root_of_unity(n as u64)
+            .unwrap()
+            .mod_pow_u64(num_blocks as u64);
+        let twiddles = (0..num_cosets)
+            .flat_map(|coset| {
+                let offset = domain.offset() * domain.generator().mod_pow_u64(coset as u64);
+                let block_offset = offset.mod_pow_u64(num_blocks as u64);
+                let mut twiddles = vec![bfe!(0); block_len];
+                let mut half = 1;
+                while half < block_len {
+                    // blocks of `2·half` elements
+                    let exponent = (block_len / (2 * half)) as u64;
+                    for i in 0..half {
+                        let point = block_offset * block_generator.mod_pow_u64(i as u64);
+                        twiddles[half - 1 + i] = point.mod_pow_u64(exponent);
+                    }
+                    half *= 2;
+                }
+                twiddles
+            })
+            .collect::<Vec<_>>();
+        let twiddles = Buf::from_slice(&twiddles);
 
         let mut rows = vec![bfe!(0); point_indices.len() * self.num_base_columns];
         let batches = point_indices
@@ -1295,8 +1306,7 @@ where
                         num_columns as u64,
                         context.log_n as i32,
                         num_cosets as i32,
-                        hi.as_ptr(),
-                        context.twiddles.as_ptr(),
+                        twiddles.as_ptr(),
                         weights.as_ptr(),
                         residues.as_ptr().cast(),
                         starts.as_ptr().cast(),
