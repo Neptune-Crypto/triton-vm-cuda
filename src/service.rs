@@ -140,7 +140,11 @@ pub fn bind(socket: impl AsRef<Path>) -> io::Result<UnixListener> {
         }
         std::fs::remove_file(socket)?;
     }
-    UnixListener::bind(socket)
+    let listener = UnixListener::bind(socket)?;
+    // for the user's processes only, wherever the socket is
+    let only_owner = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+    std::fs::set_permissions(socket, only_owner)?;
+    Ok(listener)
 }
 
 /// Proves for whoever connects, forever. Requests are served one at a time:

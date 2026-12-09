@@ -887,6 +887,7 @@ where
         let uploaded_columns = match (&derived, &preloaded) {
             (_, Some(_)) => vec![],
             (Some(derived), None) => derived.uploaded_columns.clone(),
+            #[allow(clippy::single_range_in_vec_init)]
             (None, None) => vec![0..T::NUM_COLUMNS],
         };
         let coefficients = preloaded.unwrap_or_else(|| Buf::new(num_base_columns * n));
@@ -1605,7 +1606,7 @@ where
         }
 
         profiler!(stop "randomizers");
-        let rows = numerators
+        numerators
             .iter()
             .zip(indeterminates)
             .enumerate()
@@ -1622,8 +1623,7 @@ where
                     .collect::<Vec<_>>()
                     .into()
             })
-            .collect();
-        rows
+            .collect()
     }
 
     /// Mirrors `Prover::randomized_interpolants_on_short_domain`: the values

@@ -108,11 +108,28 @@ impl GpuProver {
         eprintln!("created main table: {num_differing_columns} of {num_columns} columns differ");
     }
 
+    /// Proves the claim about the execution with the given trace. Mirrors
+    /// `Prover::prove`: for the same seed, the proof is the same.
+    ///
+    /// One proof is produced at a time: a call waits for those that are
+    /// under way, on whatever thread.
+    ///
+    /// # Panics
+    ///
+    /// The process is aborted if the GPU reports an error, such as running
+    /// out of memory.
     pub fn prove(
         self,
         claim: &Claim,
         aet: &AlgebraicExecutionTrace,
     ) -> Result<Proof, ProvingError> {
+        // The proofs share the GPU and its memory. A proof that panicked
+        // has dropped whatever it held.
+        static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _gpu = GPU
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
         let cpu_prover = Prover::new(self.parameters)
             .set_randomness_seed_which_may_break_zero_knowledge(self.randomness_seed);
 
@@ -198,6 +215,7 @@ impl GpuProver {
         let mut work_main = None;
         let num_original_main_columns =
             MasterMainTable::NUM_COLUMNS - DEGREE_LOWERING_MAIN_NUM_COLUMNS;
+        #[allow(clippy::single_range_in_vec_init)]
         let derived_main_columns = DerivedColumns {
             uploaded_columns: vec![0..num_original_main_columns],
             tapes: DEGREE_LOWERING_MAIN_TAPES,
@@ -232,7 +250,7 @@ impl GpuProver {
         .min(quotient_coset_offsets.len());
         if std::env::var("TVM_CUDA_VERBOSE").is_ok() {
             eprintln!(
-                "caching {num_cached_cosets} cosets; {:.1} GiB free, one coset is {:.1} GiB",
+                "room for {num_cached_cosets} cosets; {:.1} GiB free, one coset is {:.1} GiB",
                 crate::device::free_bytes() as f64 / (1u64 << 30) as f64,
                 (gpu_main_table.coset_len(&context) * 8) as f64 / (1u64 << 30) as f64,
             );
@@ -298,7 +316,7 @@ impl GpuProver {
 
         profiler!(start "aux tables");
         profiler!(start "Merkle tree");
-        assert!(MasterAuxTable::NUM_COLUMNS * 3 <= MasterMainTable::NUM_COLUMNS);
+        const { assert!(MasterAuxTable::NUM_COLUMNS * 3 <= MasterMainTable::NUM_COLUMNS) };
         let mut work_aux = None;
         // The degree-lowering columns come after the original tables' columns
         // and before the batch randomizers.
@@ -306,6 +324,7 @@ impl GpuProver {
         assert_eq!(first_derived_aux_column, crate::extension::num_columns());
         let first_batch_randomizer_column =
             first_derived_aux_column + DEGREE_LOWERING_AUX_NUM_COLUMNS;
+        #[allow(clippy::single_range_in_vec_init)]
         let derived_aux_columns = DerivedColumns {
             uploaded_columns: vec![first_batch_randomizer_column..MasterAuxTable::NUM_COLUMNS],
             tapes: DEGREE_LOWERING_AUX_TAPES,
