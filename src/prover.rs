@@ -244,23 +244,16 @@ impl GpuProver {
             std::thread::spawn(move || master_main_table.prepare_batch_randomizers())
         };
 
-        // If the values on all cosets for the quotient can be kept, those of
-        // the auxiliary table are, not those of the main table: they take
-        // less memory, which leaves room for evaluating on two cosets at
-        // once in more places.
-        let keeps_aux_cosets = num_cached_cosets == quotient_coset_offsets.len();
-        let num_cached_cosets = if keeps_aux_cosets {
-            0
-        } else {
-            num_cached_cosets
-        };
-
         // If not all cosets for the quotient fit next to everything else,
         // memory is so short that whatever is not needed for a while makes
         // room: work buffers are allocated again when they are needed, and
         // the Merkle trees wait in host memory for the rows to be opened.
         // That memory is set up while the GPU is busy.
-        let memory_is_short = !keeps_aux_cosets && num_cached_cosets < quotient_coset_offsets.len();
+        let memory_is_short = num_cached_cosets < quotient_coset_offsets.len();
+
+        // The quotient needs few columns on its last coset, see
+        // `quotient::Derivation`: no point in keeping all of them.
+        let num_cached_cosets = num_cached_cosets.min(quotient_coset_offsets.len().max(1) - 1);
         let mut tree_storage = Vec::new();
         if memory_is_short {
             let len = DeviceMerkleTree::host_len(domains.fri.len());
@@ -334,20 +327,8 @@ impl GpuProver {
             Some(derived_aux_columns),
         );
         drop(original_main_trace);
-        let mut aux_merkle_tree = gpu_aux_table.fri_domain_merkle_tree(
-            domains.fri,
-            &context,
-            &mut work_aux,
-            if keeps_aux_cosets {
-                &quotient_coset_offsets
-            } else {
-                &[]
-            },
-            None,
-        );
-        if keeps_aux_cosets {
-            work_aux = None;
-        }
+        let mut aux_merkle_tree =
+            gpu_aux_table.fri_domain_merkle_tree(domains.fri, &context, &mut work_aux, &[], None);
         if let Some(storage) = tree_storage.pop() {
             aux_merkle_tree.move_to_host(storage.join().expect("no panic"));
         }

@@ -176,8 +176,6 @@ pub struct Tape {
     /// The number of operations.
     pub num_ops: usize,
 
-    /// The number of runs.
-    pub num_runs: usize,
     pub constants: Vec<u64>,
     pub num_words: usize,
 
@@ -565,14 +563,11 @@ impl TapeBuilder {
         // Operations that follow each other rarely have the same opcode and
         // flags: grouping them into runs with a common header does not pay.
         let num_ops = ops.len();
-        let num_runs = num_ops;
-        let runs = ops;
 
         let num_stores = self.ops.iter().filter(|op| op.code >= STORE_B).count();
         Tape {
-            ops: runs,
+            ops,
             num_ops,
-            num_runs,
             constants: self.constants,
             num_words,
             num_stores,
