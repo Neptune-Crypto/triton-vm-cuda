@@ -596,6 +596,7 @@ pub(crate) fn evaluate_base_columns_with_powers(
             block_len as u64,
             powers.as_ptr(),
             num_points as i32,
+            1,
             scratch.as_ptr(),
             sums.as_ptr(),
         );

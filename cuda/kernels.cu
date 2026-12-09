@@ -332,6 +332,67 @@ __global__ void k_inner_products_tiled(const u64 *coefs, u64 ncols, u64 n, const
     }
 }
 
+// Like `k_inner_products`, for at most two vectors that are the powers of a
+// point `z`, in the order of the coefficients, which is bit-reversed:
+// `vecs[k][p]` is `z_k` to the power of the bit-reversed `p`.
+//
+// Split a position into its lowest `h` bits, `lo`, and the bits above,
+// `hi`. The power at that position is then a product: of the power at
+// position `lo`, and of the power at position `hi · 2^h`. A thread works on
+// the coefficients of one column that share `lo`. It adds up their products
+// with the powers for their `hi`, which come from a table that is short
+// enough for the fastest cache, and multiplies the sum by the power for its
+// `lo`. `table[k][hi]` is `vecs[k][hi · 2^h]`.
+//
+// The threads of a block work on neighboring `lo`, which makes their reads
+// of the coefficients coalesced, and add up their results.
+//
+// The number of points is known at compile time: otherwise, the sums are
+// not kept in registers, which makes the kernel several times slower.
+template <int npoints>
+__global__ void k_inner_products_of_powers(const u64 *coefs, u64 ncols, int log_n, int h,
+                                           const u64 *table, const u64 *vecs, u64 *out) {
+    __shared__ u64 sums[256 * 6];
+    const u64 n = 1ull << log_n;
+    const u64 table_len = n >> h;
+    const u64 blocks_per_column = (1ull << h) / 256;
+    const u64 c = blockIdx.x / blocks_per_column, b = blockIdx.x % blocks_per_column;
+    const u64 lo = b * 256 + threadIdx.x;
+    const u64 *column = coefs + c * n + lo;
+    Sum192 acc[npoints][3];
+    for (int k = 0; k < npoints; k++)
+        for (int j = 0; j < 3; j++) acc[k][j] = Sum192{0, 0, 0};
+    for (u64 hi = 0; hi < table_len; hi++) {
+        u64 coefficient = column[hi << h];
+        for (int k = 0; k < npoints; k++)
+            for (int j = 0; j < 3; j++)
+                add_product(acc[k][j], coefficient, table[3 * (k * table_len + hi) + j]);
+    }
+    for (int k = 0; k < npoints; k++) {
+        X sum = X{reduce(acc[k][0]), reduce(acc[k][1]), reduce(acc[k][2])};
+        X result = sum * ldw(vecs + (u64)k * 3 * n, lo);
+        sums[6 * threadIdx.x + 3 * k] = result.c0;
+        sums[6 * threadIdx.x + 3 * k + 1] = result.c1;
+        sums[6 * threadIdx.x + 3 * k + 2] = result.c2;
+    }
+    __syncthreads();
+    // one thread per point and coefficient adds up the threads' results
+    if (threadIdx.x < 3 * npoints) {
+        u64 sum = 0;
+        for (int t = 0; t < 256; t++) sum = fadd(sum, sums[6 * t + threadIdx.x]);
+        out[3 * (b * ncols + c) * npoints + threadIdx.x] = sum;
+    }
+}
+
+// out[k][3 * i + j] = vecs[k][3 * (i << h) + j], for extension field elements
+__global__ void k_every_nth_power(const u64 *vecs, u64 n, int h, int npoints, u64 *out) {
+    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u64 len = n >> h;
+    if (t >= 3 * npoints * len) return;
+    u64 k = t / (3 * len), word = t % (3 * len);
+    out[t] = vecs[k * 3 * n + 3 * ((word / 3) << h) + word % 3];
+}
+
 // out[i] = Σ_b partials[b * count + i], for extension field elements.
 __global__ void k_sum_partials(const u64 *partials, u64 num_blocks, u64 count, u64 *out) {
     u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
@@ -373,9 +434,12 @@ __global__ void k_reduce_short(const u64 *coefs, u64 ncols, int log_n, int log_l
 // reads from global memory coalesced: the threads of a block work on one run
 // together, each on every 256th coefficient, and then add up their sums. A
 // block handles `runs_per_block` neighboring runs.
+//
+// The number of tables is known at compile time, which keeps the sums in
+// registers.
+template <int num_tables>
 __global__ void k_reduce_short_coalesced(const u64 *coefs, u64 ncols, int log_n, int log_len,
-                                         const u64 *cp, int num_tables, u64 runs_per_block,
-                                         u64 *out) {
+                                         const u64 *cp, u64 runs_per_block, u64 *out) {
     __shared__ u64 sums[4 * 256];
     __shared__ u64 warp_sums[4 * 8];
     u64 len = 1ull << log_len;
@@ -385,13 +449,14 @@ __global__ void k_reduce_short_coalesced(const u64 *coefs, u64 ncols, int log_n,
         u64 run_index = blockIdx.x * runs_per_block + i;
         u64 c = run_index >> log_len, position = run_index & (len - 1);
         const u64 *run = coefs + (c << log_n) + (position << (log_n - log_len));
-        u64 acc[4] = {0, 0, 0, 0};
+        u64 acc[num_tables];
+        for (int k = 0; k < num_tables; k++) acc[k] = 0;
         for (u64 term = threadIdx.x; term < num_terms; term += 256) {
             u64 coefficient = run[term];
             for (int k = 0; k < num_tables; k++)
                 acc[k] = fadd(acc[k], mont_mul(coefficient, cp[k * num_terms + term]));
         }
-        for (int k = 0; k < 4; k++) sums[4 * threadIdx.x + k] = acc[k];
+        for (int k = 0; k < num_tables; k++) sums[4 * threadIdx.x + k] = acc[k];
         __syncthreads();
         if (threadIdx.x % 32 == 0) {
             for (int k = 0; k < num_tables; k++) {
@@ -1632,11 +1697,34 @@ void gpu_weighted_sum(const u64 *coefs, u64 ncols, int log_n, const u64 *wts, u6
 }
 // out[c * npoints + k] = Σ_p coefs[c][p] · vecs[k][p]; `scratch` holds
 // 3 · (n / block_len) · ncols · npoints words.
+//
+// If the vectors are the powers of a point each, in the order of
+// coefficients, see `k_inner_products_of_powers`, saying so makes for a
+// faster kernel.
 void gpu_inner_products(const u64 *coefs, u64 ncols, u64 n, u64 block_len, const u64 *vecs,
-                        int npoints, u64 *scratch, u64 *out) {
+                        int npoints, int vecs_are_powers, u64 *scratch, u64 *out) {
     if (npoints > 4) abort();
     u64 num_blocks = n / block_len;
-    if (npoints <= 2 && block_len == INNER_TILE_ROWS) {
+    // the binary logarithm of the length of the table of powers that
+    // `k_inner_products_of_powers` uses
+    const int LOG_TABLE_LEN = 10;
+    int log_n = 0;
+    while ((1ull << log_n) < n) log_n++;
+    if (vecs_are_powers && npoints <= 2 && log_n >= LOG_TABLE_LEN + 8 &&
+        (n >> LOG_TABLE_LEN) / 256 <= num_blocks) {
+        const int h = log_n - LOG_TABLE_LEN;
+        // the table lives at the end of the scratch space, which is large
+        // enough for both
+        num_blocks = (1ull << h) / 256;
+        u64 *table = scratch + 3 * num_blocks * ncols * npoints;
+        k_every_nth_power<<<grid(3 * npoints << LOG_TABLE_LEN), 256>>>(vecs, n, h, npoints, table);
+        if (npoints == 1)
+            k_inner_products_of_powers<1><<<(unsigned)(ncols * num_blocks), 256>>>(
+                coefs, ncols, log_n, h, table, vecs, scratch);
+        else
+            k_inner_products_of_powers<2><<<(unsigned)(ncols * num_blocks), 256>>>(
+                coefs, ncols, log_n, h, table, vecs, scratch);
+    } else if (npoints <= 2 && block_len == INNER_TILE_ROWS) {
         static bool attribute_is_set = false;
         size_t shared_bytes = (2 * 3 * INNER_TILE_ROWS + INNER_TILE_COLUMNS * INNER_TILE_ROWS +
                                6 * 256) * 8;
@@ -1662,8 +1750,15 @@ void gpu_reduce_short(const u64 *coefs, u64 ncols, int log_n, int log_len, const
     if (log_n - log_len >= 8) {
         u64 runs_per_block = log_len >= 4 ? 16 : 1ull << log_len;
         u64 num_blocks = (ncols << log_len) / runs_per_block;
-        k_reduce_short_coalesced<<<(unsigned)num_blocks, 256>>>(coefs, ncols, log_n, log_len, cp,
-                                                                num_tables, runs_per_block, out);
+#define REDUCE_SHORT(NUM_TABLES) \
+    k_reduce_short_coalesced<NUM_TABLES><<<(unsigned)num_blocks, 256>>>( \
+        coefs, ncols, log_n, log_len, cp, runs_per_block, out)
+        switch (num_tables) {
+        case 1: REDUCE_SHORT(1); break;
+        case 2: REDUCE_SHORT(2); break;
+        case 3: REDUCE_SHORT(3); break;
+        default: REDUCE_SHORT(4); break;
+        }
     } else {
         k_reduce_short<<<grid(ncols << log_len), 256>>>(coefs, ncols, log_n, log_len, cp,
                                                         num_tables, out);

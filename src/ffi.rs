@@ -80,6 +80,7 @@ unsafe extern "C" {
         block_len: u64,
         vecs: *const u64,
         npoints: i32,
+        vecs_are_powers: i32,
         scratch: *mut u64,
         out: *mut u64,
     );
