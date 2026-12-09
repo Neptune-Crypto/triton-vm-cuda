@@ -69,44 +69,86 @@ pub fn quotient_segments(
     let weights_buf = Buf::from_slice(x_field_element::as_flat_slice(quotient_combination_weights));
     let tape_buf = Buf::from_raw(AIR_TAPE);
     let tape_constants_buf = Buf::from_raw(AIR_TAPE_CONSTANTS);
-    let quotient_buf = Buf::new(3 * quotient_domain.len());
+    // The quotient stays while the tables' buffers come and go.
+    let quotient_buf = Buf::new_at_end(3 * quotient_domain.len());
 
     profiler!(start "calculate quotients");
-    for coset_index in 0..num_cosets {
-        let working_domain = working_domain.with_offset(iota.mod_pow(coset_index as u64) * psi);
+    // Two cosets are done at once, if the values of both tables on both
+    // cosets can be had at the same time: evaluating on two cosets at once is
+    // faster than on one after the other.
+    let coset_offset = |coset_index: usize| iota.mod_pow(coset_index as u64) * psi;
+    let (mut second_work_main, mut second_work_aux) = (None, None);
 
+    // What is needed in any case gets its memory before anything that is
+    // merely nice to have.
+    let offsets = (0..num_cosets).map(coset_offset).collect::<Vec<_>>();
+    if !offsets.iter().all(|&o| gpu_main_table.coset_is_cached(o)) {
+        work_main.get_or_insert_with(|| Buf::new(gpu_main_table.coset_len(context)));
+    }
+    if !offsets.iter().all(|&o| gpu_aux_table.coset_is_cached(o)) {
+        work_aux.get_or_insert_with(|| Buf::new(gpu_aux_table.coset_len(context)));
+    }
+    let mut coset_index = 0;
+    while coset_index < num_cosets {
         profiler!(start "poly evaluate");
-        let main_values = gpu_main_table.coset(working_domain.offset(), context, work_main);
-        let aux_values = gpu_aux_table.coset(working_domain.offset(), context, work_aux);
+        let offsets = [coset_offset(coset_index), coset_offset(coset_index + 1)];
+        let is_pair = coset_index + 1 < num_cosets
+            && gpu_main_table.has_room_for_two_cosets(
+                offsets,
+                context,
+                work_main,
+                &mut second_work_main,
+            )
+            && gpu_aux_table.has_room_for_two_cosets(
+                offsets,
+                context,
+                work_aux,
+                &mut second_work_aux,
+            );
+        let values = if is_pair {
+            let main =
+                gpu_main_table.two_cosets(offsets, context, work_main, &mut second_work_main);
+            let aux = gpu_aux_table.two_cosets(offsets, context, work_aux, &mut second_work_aux);
+            vec![(main[0], aux[0]), (main[1], aux[1])]
+        } else {
+            let main = gpu_main_table.coset(offsets[0], context, work_main);
+            let aux = gpu_aux_table.coset(offsets[0], context, work_aux);
+            vec![(main, aux)]
+        };
         profiler!(stop "poly evaluate");
 
-        profiler!(start "AIR evaluation");
-        // The consistency zerofier, `X^n - 1`, is constant on the coset.
-        let consistency_zerofier_inverse =
-            (working_domain.offset().mod_pow(num_rows as u64) - bfe!(1)).inverse();
-        // SAFETY: the buffers have the lengths the kernel assumes.
-        unsafe {
-            ffi::gpu_air_tape(
-                main_values,
-                aux_values,
-                num_rows as u64,
-                1,
-                challenges_buf.as_ptr(),
-                weights_buf.as_ptr(),
-                tape_buf.as_ptr(),
-                AIR_TAPE.len() as u32,
-                tape_constants_buf.as_ptr(),
-                working_domain.offset().raw_u64(),
-                context.twiddles_ptr(),
-                consistency_zerofier_inverse.raw_u64(),
-                domains.trace.generator().inverse().raw_u64(),
-                quotient_buf.as_ptr(),
-                num_cosets as u64,
-                coset_index as u64,
-            );
+        for (main_values, aux_values) in values {
+            let working_domain = working_domain.with_offset(coset_offset(coset_index));
+            profiler!(start "AIR evaluation");
+            // The consistency zerofier, `X^n - 1`, is constant on the coset.
+            let consistency_zerofier_inverse =
+                (working_domain.offset().mod_pow(num_rows as u64) - bfe!(1)).inverse();
+            // SAFETY: the buffers have the lengths the kernel assumes.
+            unsafe {
+                ffi::gpu_air_tape(
+                    main_values,
+                    aux_values,
+                    num_rows as u64,
+                    1,
+                    challenges_buf.as_ptr(),
+                    weights_buf.as_ptr(),
+                    tape_buf.as_ptr(),
+                    AIR_TAPE.len() as u32,
+                    tape_constants_buf.as_ptr(),
+                    working_domain.offset().raw_u64(),
+                    context.twiddles_ptr(),
+                    consistency_zerofier_inverse.raw_u64(),
+                    domains.trace.generator().inverse().raw_u64(),
+                    quotient_buf.as_ptr(),
+                    num_cosets as u64,
+                    coset_index as u64,
+                );
+            }
+            profiler!(stop "AIR evaluation");
+            coset_index += 1;
         }
-        profiler!(stop "AIR evaluation");
     }
+    drop((second_work_main, second_work_aux));
     profiler!(stop "calculate quotients");
 
     profiler!(start "overflow domain");

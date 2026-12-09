@@ -46,14 +46,23 @@ impl Arena {
         len.max(1).next_multiple_of(Self::ALIGNMENT)
     }
 
-    /// The smallest free part that is long enough.
+    /// Buffers of fewer elements than this are small.
+    const SMALL_LEN: usize = 1 << 24;
+
+    /// The smallest free part that is long enough or, for a small buffer,
+    /// the first one: small buffers that stay while large ones come and go
+    /// must not end up in the middle of what is free for large ones.
     fn allocate(&mut self, len: usize) -> Option<usize> {
-        let (position, &(offset, part_len)) = self
+        let mut long_enough_parts = self
             .free
             .iter()
             .enumerate()
-            .filter(|&(_, &(_, part_len))| part_len >= len)
-            .min_by_key(|&(_, &(_, part_len))| part_len)?;
+            .filter(|&(_, &(_, part_len))| part_len >= len);
+        let (position, &(offset, part_len)) = if len < Self::SMALL_LEN {
+            long_enough_parts.next()?
+        } else {
+            long_enough_parts.min_by_key(|&(_, &(_, part_len))| part_len)?
+        };
         if part_len == len {
             self.free.remove(position);
         } else {
@@ -244,17 +253,19 @@ impl Buf {
         })
     }
 
-    /// Like [`Self::new`], for a buffer that will be freed while buffers
-    /// that are allocated after it stay: it is put where it leaves no hole.
-    pub fn new_short_lived(len: usize) -> Self {
+    /// Like [`Self::new`], at the end of the free memory: for a buffer that
+    /// will be freed while buffers that are allocated after it stay, or that
+    /// stays while buffers that are allocated before it are freed. Either
+    /// would leave a hole, or be one, among the other buffers.
+    pub fn new_at_end(len: usize) -> Self {
         Self::new_in_arena(len, true)
     }
 
-    fn new_in_arena(len: usize, is_short_lived: bool) -> Self {
+    fn new_in_arena(len: usize, is_at_end: bool) -> Self {
         init();
         let capacity = Arena::round_up(len);
         if let Some(arena) = ARENA.lock().unwrap().as_mut()
-            && let Some(ptr) = if is_short_lived {
+            && let Some(ptr) = if is_at_end {
                 arena.allocate_at_end(capacity)
             } else {
                 arena.allocate(capacity)
@@ -957,7 +968,7 @@ where
             }
             if !derived.trace_columns_to_keep.is_empty() {
                 assert_eq!(1, width);
-                let copy = Buf::new_short_lived(derived.trace_columns_to_keep.len() * n);
+                let copy = Buf::new_at_end(derived.trace_columns_to_keep.len() * n);
                 for (position, &column) in derived.trace_columns_to_keep.iter().enumerate() {
                     // SAFETY: both buffers hold the column.
                     unsafe {
@@ -1100,6 +1111,54 @@ where
         let work = work.get_or_insert_with(|| Buf::new(self.coset_len(context)));
         self.evaluate_on_coset(offset, context, work);
         work.as_ptr()
+    }
+
+    /// Whether [`Self::two_cosets`] can have the values on both cosets at
+    /// hand at the same time: that takes a second work buffer, which is
+    /// allocated if there is room for it, unless the values on one of the
+    /// cosets are kept anyway. The work buffer must exist already, as must
+    /// everything else that is needed in any case.
+    pub fn has_room_for_two_cosets(
+        &self,
+        offsets: [BFieldElement; 2],
+        context: &Context,
+        work: &mut Option<Buf>,
+        second_work: &mut Option<Buf>,
+    ) -> bool {
+        if offsets.iter().any(|&offset| self.coset_is_cached(offset)) {
+            return true;
+        }
+        if !self.evaluates_on_two_cosets(context) {
+            return false;
+        }
+        if work.is_none() {
+            // first things first
+            return false;
+        }
+        if second_work.is_none() {
+            *second_work = Buf::try_new(self.coset_len(context));
+        }
+        second_work.is_some()
+    }
+
+    /// Like [`Self::coset`], for two cosets, which must be possible, see
+    /// [`Self::has_room_for_two_cosets`].
+    pub fn two_cosets(
+        &self,
+        offsets: [BFieldElement; 2],
+        context: &Context,
+        work: &mut Option<Buf>,
+        second_work: &mut Option<Buf>,
+    ) -> [*const u64; 2] {
+        match offsets.map(|offset| self.coset_is_cached(offset)) {
+            [false, false] => {
+                let work = work.as_ref().expect("work buffer must exist");
+                let second_work = second_work.as_ref().expect("work buffer must exist");
+                self.evaluate_on_two_cosets(offsets, context, [work, second_work]);
+                [work.as_ptr(), second_work.as_ptr()]
+            }
+            _ => offsets.map(|offset| self.coset(offset, context, work)),
+        }
     }
 
     /// Adds the given multiple of the trace randomizers to the interpolants.
@@ -1736,18 +1795,22 @@ where
     }
 
     /// The Merkle tree of all rows of the table over the FRI domain. The
-    /// values on the cosets with the given offsets are kept.
+    /// values on the cosets with the given offsets are kept. The tree's nodes
+    /// go to the given tree, if there is one, which allows for allocating it
+    /// earlier.
     pub fn fri_domain_merkle_tree(
         &mut self,
         fri_domain: ArithmeticDomain,
         context: &Context,
         work: &mut Option<Buf>,
         offsets_to_cache: &[BFieldElement],
+        tree: Option<DeviceMerkleTree>,
     ) -> DeviceMerkleTree {
         let n = context.n();
         let num_cosets = fri_domain.len() / n;
         assert_eq!(fri_domain.len(), num_cosets * n);
-        let tree = DeviceMerkleTree::new(fri_domain.len());
+        let tree = tree.unwrap_or_else(|| DeviceMerkleTree::new(fri_domain.len()));
+        assert_eq!(fri_domain.len(), tree.num_leafs);
 
         // The cosets to keep get their memory before the work buffer does:
         // once the work buffer is dropped, the free memory after it is in one
@@ -1884,7 +1947,7 @@ impl DeviceMerkleTree {
     pub fn new(num_leafs: usize) -> Self {
         assert!(num_leafs.is_power_of_two());
         // A tree may move to host memory while later buffers stay.
-        let nodes = Buf::new_short_lived(2 * num_leafs * Digest::LEN);
+        let nodes = Buf::new_at_end(2 * num_leafs * Digest::LEN);
         Self {
             nodes,
             num_leafs,
@@ -1950,7 +2013,7 @@ impl DeviceMerkleTree {
         let Some((storage, _)) = self.host_leafs.take() else {
             return;
         };
-        self.nodes = Buf::new_short_lived(2 * self.num_leafs * Digest::LEN);
+        self.nodes = Buf::new_at_end(2 * self.num_leafs * Digest::LEN);
         let num_bytes = 8 * Self::host_len(self.num_leafs) as u64;
         // SAFETY: both buffers hold the leafs.
         unsafe { ffi::gpu_upload(self.leafs_ptr(), storage.0.as_ptr(), num_bytes) };

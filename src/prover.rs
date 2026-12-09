@@ -208,6 +208,9 @@ impl GpuProver {
             extend_main_trace: false,
             preloaded: uploaded_main_table,
         };
+        // The tree gets its memory before the table does: what the table
+        // sets aside for a while then leaves no hole next to the tree.
+        let main_merkle_tree = DeviceMerkleTree::new(domains.fri.len());
         let mut gpu_main_table = DeviceTable::new(
             master_main_table.as_ref(),
             &context,
@@ -241,12 +244,23 @@ impl GpuProver {
             std::thread::spawn(move || master_main_table.prepare_batch_randomizers())
         };
 
+        // If the values on all cosets for the quotient can be kept, those of
+        // the auxiliary table are, not those of the main table: they take
+        // less memory, which leaves room for evaluating on two cosets at
+        // once in more places.
+        let keeps_aux_cosets = num_cached_cosets == quotient_coset_offsets.len();
+        let num_cached_cosets = if keeps_aux_cosets {
+            0
+        } else {
+            num_cached_cosets
+        };
+
         // If not all cosets for the quotient fit next to everything else,
         // memory is so short that whatever is not needed for a while makes
         // room: work buffers are allocated again when they are needed, and
         // the Merkle trees wait in host memory for the rows to be opened.
         // That memory is set up while the GPU is busy.
-        let memory_is_short = num_cached_cosets < quotient_coset_offsets.len();
+        let memory_is_short = !keeps_aux_cosets && num_cached_cosets < quotient_coset_offsets.len();
         let mut tree_storage = Vec::new();
         if memory_is_short {
             let len = DeviceMerkleTree::host_len(domains.fri.len());
@@ -260,6 +274,7 @@ impl GpuProver {
             &context,
             &mut work_main,
             &quotient_coset_offsets[..num_cached_cosets],
+            Some(main_merkle_tree),
         );
         let mut main_merkle_tree = main_merkle_tree;
         if let Some(storage) = tree_storage.pop() {
@@ -319,8 +334,20 @@ impl GpuProver {
             Some(derived_aux_columns),
         );
         drop(original_main_trace);
-        let mut aux_merkle_tree =
-            gpu_aux_table.fri_domain_merkle_tree(domains.fri, &context, &mut work_aux, &[]);
+        let mut aux_merkle_tree = gpu_aux_table.fri_domain_merkle_tree(
+            domains.fri,
+            &context,
+            &mut work_aux,
+            if keeps_aux_cosets {
+                &quotient_coset_offsets
+            } else {
+                &[]
+            },
+            None,
+        );
+        if keeps_aux_cosets {
+            work_aux = None;
+        }
         if let Some(storage) = tree_storage.pop() {
             aux_merkle_tree.move_to_host(storage.join().expect("no panic"));
         }
@@ -365,7 +392,7 @@ impl GpuProver {
         // The auxiliary table's work buffer is only needed again for opening
         // rows. If memory is short, so are the main table's cached cosets.
         work_aux = None;
-        if memory_is_short {
+        if memory_is_short || keeps_aux_cosets {
             work_main = None;
         }
         let fri_domain_codeword_bytes = domains.fri.len() * size_of::<XFieldElement>();
@@ -373,7 +400,9 @@ impl GpuProver {
         let tail_bytes = 8 * fri_domain_codeword_bytes + 3 * merkle_tree_bytes + (1 << 28);
         profiler!(start "free memory");
         let mut num_dropped_cosets = 0;
-        while crate::device::free_bytes() < tail_bytes && gpu_main_table.drop_cached_coset() {
+        while crate::device::free_bytes() < tail_bytes
+            && (gpu_main_table.drop_cached_coset() || gpu_aux_table.drop_cached_coset())
+        {
             num_dropped_cosets += 1;
         }
         if std::env::var("TVM_CUDA_VERBOSE").is_ok() {
