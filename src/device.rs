@@ -1865,7 +1865,6 @@ where
             gathered.download(&mut elements);
             set_rows(&positions, &elements);
         }
-        drop(set_rows);
         self.cached_cosets.clear();
         rows
     }

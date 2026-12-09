@@ -1,5 +1,5 @@
 //! Turns constraint circuits into a "tape": a linear program for the small
-//! virtual machine in `cuda/tape.cu`, which evaluates it for every row.
+//! virtual machine in `cuda/kernels.cu`, which evaluates it for every row.
 //!
 //! A value is one word (base field element) or three (extension field
 //! element) of the machine's per-thread memory. Words are reused once their
@@ -173,9 +173,6 @@ pub struct Tape {
     /// and the two arguments, 16 bits each.
     pub ops: Vec<u64>,
 
-    /// The number of operations.
-    pub num_ops: usize,
-
     pub constants: Vec<u64>,
     pub num_words: usize,
 
@@ -265,7 +262,13 @@ impl TapeBuilder {
 
         // Multiplying by the constant -1 is how the circuits express negation
         // and subtraction.
-        let is_minus_one = |circuit: &ConstraintCircuit<II>| matches!(circuit.expression, CircuitExpression::BConst(c) if c == BFieldElement::new(BFieldElement::MAX));
+        let minus_one = BFieldElement::new(BFieldElement::MAX);
+        let is_minus_one = |circuit: &ConstraintCircuit<II>| {
+            let CircuitExpression::BConst(constant) = &circuit.expression else {
+                return false;
+            };
+            *constant == minus_one
+        };
         let negated_operand = |this: &mut Self, circuit: &ConstraintCircuit<II>| {
             let CircuitExpression::BinOp(BinOp::Mul, lhs, rhs) = &circuit.expression else {
                 return None;
@@ -562,12 +565,10 @@ impl TapeBuilder {
 
         // Operations that follow each other rarely have the same opcode and
         // flags: grouping them into runs with a common header does not pay.
-        let num_ops = ops.len();
 
         let num_stores = self.ops.iter().filter(|op| op.code >= STORE_B).count();
         Tape {
             ops,
-            num_ops,
             constants: self.constants,
             num_words,
             num_stores,

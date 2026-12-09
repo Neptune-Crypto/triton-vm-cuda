@@ -46,7 +46,10 @@ fn main() {
     }
 
     println!(
-        r#"{{"program":{},"claim":{},"non_determinism":{},"max_log2_padded_height":{},"env_vars":{}}}"#,
+        concat!(
+            r#"{{"program":{},"claim":{},"non_determinism":{},"#,
+            r#""max_log2_padded_height":{},"env_vars":{}}}"#,
+        ),
         serde_json::to_string(&program).unwrap(),
         serde_json::to_string(&claim).unwrap(),
         serde_json::to_string(&NonDeterminism::default()).unwrap(),

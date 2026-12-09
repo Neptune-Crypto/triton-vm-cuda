@@ -156,15 +156,6 @@ fn main() {
     let air_tapes = (0..NUM_COSET_CLASSES)
         .map(|min_class| air_tape(&constraints, min_class))
         .collect::<Vec<_>>();
-    for (min_class, tape) in air_tapes.iter().enumerate() {
-        println!(
-            "cargo::warning=AIR tape for classes from {min_class}: {} operations, {} constants, \
-             {} words of memory",
-            tape.num_ops,
-            tape.constants.len(),
-            tape.num_words,
-        );
-    }
     // The runs of neighboring base field columns of the main table and of
     // the auxiliary table that each tape reads.
     let air_tape_columns = air_tapes
@@ -184,18 +175,6 @@ fn main() {
             })
         })
         .collect::<Vec<_>>();
-    for (min_class, [main, aux]) in air_tape_columns.iter().enumerate() {
-        let len =
-            |runs: &[(usize, usize)]| runs.iter().map(|(start, end)| end - start).sum::<usize>();
-        println!(
-            "cargo::warning=AIR tape for classes from {min_class} reads {} main columns in {} runs, \
-             {} auxiliary base columns in {} runs",
-            len(main),
-            main.len(),
-            len(aux),
-            aux.len(),
-        );
-    }
     let air_tape_num_words = air_tapes.iter().map(|tape| tape.num_words).max().unwrap();
     let max_degree = (constraints
         .init()
@@ -318,12 +297,10 @@ fn main() {
             .map(|(tape, _)| tape.num_words)
             .max()
             .unwrap();
-        let num_ops = sections.iter().map(|(tape, _)| tape.num_ops).sum::<usize>();
         let num_columns = sections
             .iter()
             .map(|(tape, _)| tape.num_stores)
             .sum::<usize>();
-        println!("cargo::warning=degree lowering {name}: {num_ops} operations, {num_words} words");
         let sections = sections
             .iter()
             .map(|(tape, is_dual_row)| {

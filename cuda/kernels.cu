@@ -176,12 +176,6 @@ __global__ void k_add_randomizers(u64 *coefs, int log_n, u64 col_first, u64 ncol
     *w = fadd(*w, mont_mul(rand[t], factor));
 }
 
-__global__ void k_scale(u64 *data, u64 count, u64 factor) {
-    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= count) return;
-    data[t] = mont_mul(data[t], factor);
-}
-
 // Column-major table of `ncols` columns of extension field elements to a
 // column-major table of 3 * ncols base field columns.
 __global__ void k_deinterleave3(const u64 *in, u64 *out, u64 ncols, u64 n) {
@@ -189,20 +183,6 @@ __global__ void k_deinterleave3(const u64 *in, u64 *out, u64 ncols, u64 n) {
     if (t >= ncols * n) return;
     u64 col = t / n, r = t % n;
     for (int k = 0; k < 3; k++) out[(3 * col + k) * n + r] = in[3 * t + k];
-}
-
-// out[i] = Σ_c wts[c] · coefs[c][i], for coefficients in bit-reversed order
-// and `out` in natural order.
-__global__ void k_weighted_sum(const u64 *coefs, u64 ncols, int log_n, const u64 *wts, u64 *out) {
-    u64 p = (u64)blockIdx.x * blockDim.x + threadIdx.x;
-    u64 n = 1ull << log_n;
-    if (p >= n) return;
-    X acc = X::zero();
-    for (u64 c = 0; c < ncols; c++) acc = acc + ldw(wts, c) * B{coefs[c * n + p]};
-    u64 i = log_n ? __brevll(p) >> (64 - log_n) : 0;
-    out[3 * i] = acc.c0;
-    out[3 * i + 1] = acc.c1;
-    out[3 * i + 2] = acc.c2;
 }
 
 // Inner products of every column with `npoints` vectors of extension field
@@ -880,8 +860,8 @@ __global__ void k_spread(const u64 *src, u64 *dst, u64 ncols, int log_l, int log
     dst[t] = (p & ((1ull << shift) - 1)) ? 0 : src[(c << log_l) + (p >> shift)];
 }
 
-// out[k][p] = coefficient k of Σ_c wts[c] · coefs[c][p]: like `k_weighted_sum`,
-// with the result in the same order as the input, as three columns.
+// out[k][p] = coefficient k of Σ_c wts[c] · coefs[c][p], for extension field
+// elements `wts[c]`: the result is three columns, in the order of the input.
 __global__ void k_weighted_sum_columns(const u64 *coefs, u64 ncols, u64 n, const u64 *wts, u64 *out) {
     u64 p = (u64)blockIdx.x * blockDim.x + threadIdx.x;
     if (p >= n) return;
@@ -1046,15 +1026,6 @@ __global__ void k_bitrev(const u64 *in, u64 *out, u64 ncols, int log_n) {
     u64 r = __brevll(i) >> (64 - log_n);
     out[col * n + r] = in[t];
 }
-
-__global__ void k_mulbench(u64 *a, u64 n, int iters) {
-    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= n) return;
-    u64 x = a[t], y = x;
-    for (int k = 0; k < iters; k++) x = mont_mul(x, y);
-    a[t] = x;
-}
-
 
 template <int R>
 static void ntt_dit_pass(const u64 *src, u64 *data, u64 ncols, int log_n, int lm, const u64 *tw,
@@ -1566,7 +1537,6 @@ void gpu_init(const unsigned char *lut, const u64 *rc, const u32 *mds) {
 }
 u64 *gpu_alloc(u64 bytes) { void *p; CHK(cudaMalloc(&p, bytes)); return (u64 *)p; }
 void gpu_free(u64 *p) { CHK(cudaFree(p)); }
-u64 *host_alloc_pinned(u64 bytes) { void *p; CHK(cudaMallocHost(&p, bytes)); return (u64 *)p; }
 void gpu_upload(u64 *dev, const u64 *host, u64 bytes) { CHK(cudaMemcpy(dev, host, bytes, cudaMemcpyHostToDevice)); }
 void gpu_download(u64 *host, const u64 *dev, u64 bytes) { CHK(cudaMemcpy(host, dev, bytes, cudaMemcpyDeviceToHost)); }
 u64 gpu_free_bytes() {
@@ -1793,16 +1763,8 @@ void gpu_add_randomizers(u64 *coefs, int log_n, u64 col_first, u64 ncols, u64 le
     k_add_randomizers<<<grid(ncols * len), 256>>>(coefs, log_n, col_first, ncols, len, rand, factor);
     CHK(cudaDeviceSynchronize());
 }
-void gpu_scale(u64 *data, u64 count, u64 factor) {
-    k_scale<<<grid(count), 256>>>(data, count, factor);
-    CHK(cudaDeviceSynchronize());
-}
 void gpu_deinterleave3(const u64 *in, u64 *out, u64 ncols, u64 n) {
     k_deinterleave3<<<grid(ncols * n), 256>>>(in, out, ncols, n);
-    CHK(cudaDeviceSynchronize());
-}
-void gpu_weighted_sum(const u64 *coefs, u64 ncols, int log_n, const u64 *wts, u64 *out) {
-    k_weighted_sum<<<grid(1ull << log_n), 256>>>(coefs, ncols, log_n, wts, out);
     CHK(cudaDeviceSynchronize());
 }
 // out[c * npoints + k] = Σ_p coefs[c][p] · vecs[k][p]; `scratch` holds
@@ -2188,10 +2150,6 @@ void gpu_gather_rows(const u64 *table, u64 ncols, u64 n, const u64 *rows, u64 nu
 }
 void gpu_bitrev(const u64 *in, u64 *out, u64 ncols, int log_n) {
     k_bitrev<<<grid(ncols << log_n), 256>>>(in, out, ncols, log_n);
-    CHK(cudaDeviceSynchronize());
-}
-void gpu_mulbench(u64 *a, u64 n, int iters) {
-    k_mulbench<<<grid(n), 256>>>(a, n, iters);
     CHK(cudaDeviceSynchronize());
 }
 }

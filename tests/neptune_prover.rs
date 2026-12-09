@@ -20,7 +20,10 @@ fn run(input: u64, max_log2_padded_height: Option<u8>, env_vars: &str) -> (Claim
         None => "null".to_string(),
     };
     let job = format!(
-        r#"{{"program":{},"claim":{},"non_determinism":{},"max_log2_padded_height":{},"env_vars":{}}}"#,
+        concat!(
+            r#"{{"program":{},"claim":{},"non_determinism":{},"#,
+            r#""max_log2_padded_height":{},"env_vars":{}}}"#,
+        ),
         serde_json::to_string(&program).unwrap(),
         serde_json::to_string(&claim).unwrap(),
         serde_json::to_string(&NonDeterminism::default()).unwrap(),

@@ -10,7 +10,6 @@ unsafe extern "C" {
     pub fn gpu_alloc(bytes: u64) -> *mut u64;
     pub fn gpu_free(p: *mut u64);
     pub fn gpu_free_bytes() -> u64;
-    pub fn host_alloc_pinned(bytes: u64) -> *mut u64;
     pub fn gpu_upload(dev: *mut u64, host: *const u64, bytes: u64);
     pub fn gpu_download(host: *mut u64, dev: *const u64, bytes: u64);
     pub fn gpu_hash_rows(
@@ -62,18 +61,10 @@ unsafe extern "C" {
         rand: *const u64,
         factor: u64,
     );
-    pub fn gpu_scale(data: *mut u64, count: u64, factor: u64);
     pub fn gpu_deinterleave3(inp: *const u64, out: *mut u64, ncols: u64, n: u64);
     pub fn gpu_merkle(tree: *mut u64, n_leafs: u64, one: u64);
     pub fn gpu_ntt(data: *mut u64, ncols: u64, log_n: i32, tw: *const u64, max_radix: i32);
     pub fn gpu_bitrev(inp: *const u64, out: *mut u64, ncols: u64, log_n: i32);
-    pub fn gpu_weighted_sum(
-        coefs: *const u64,
-        ncols: u64,
-        log_n: i32,
-        wts: *const u64,
-        out: *mut u64,
-    );
     pub fn gpu_inner_products(
         coefs: *const u64,
         ncols: u64,
@@ -389,5 +380,4 @@ unsafe extern "C" {
         num_rows: u64,
         out: *mut u64,
     );
-    pub fn gpu_mulbench(a: *mut u64, n: u64, iters: i32);
 }

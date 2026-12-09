@@ -1,9 +1,18 @@
 [package]
 name = "triton-vm-cuda"
+description = """
+A prover for Triton VM that runs on an NVIDIA GPU. Its proofs are those of Triton VM's own prover.
+"""
+keywords = ["zero-knowledge", "STARK", "virtual-machine", "GPU", "CUDA"]
+categories = ["cryptography", "mathematics"]
+
 version = "0.1.0"
 edition = "2024"
-description = "CUDA prover for Triton VM"
+rust-version = "1.89"
+authors = ["Triton Software AG"]
 license = "MIT OR Apache-2.0"
+homepage = "https://triton-vm.org/"
+readme = "README.md"
 
 [dependencies]
 triton-vm = { git = "https://github.com/TritonVM/triton-vm.git", rev = "52634070c738551bed2d5c0f571a4798633d5b1c" }
