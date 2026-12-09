@@ -1,0 +1,26 @@
+// Like `spin.tasm`, but for small execution traces: spins 2^input times,
+// with no lower bound on the input. The padded height is roughly
+// 2^(input + 4). Only inputs up to 15 are meaningful; beyond that, use
+// `spin.tasm`.
+read_io 1
+  hint log2_num_iterations: u32 = stack[0]
+
+push 2 pow
+  hint num_iterations = stack[0]
+
+// do the spin 🌀
+sponge_init
+call spin
+halt
+
+// BEFORE: _ num_iterations
+// AFTER:  _ 0
+spin:
+  sponge_squeeze                // _ n [_; 10]
+  write_mem 5 write_mem 4       // _ n [_; 1]
+
+  split
+  pop 2                         // _ n
+
+  dup 0 push 0 eq skiz return
+  addi -1 recurse

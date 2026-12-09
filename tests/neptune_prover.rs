@@ -28,6 +28,12 @@ fn run(input: u64, max_log2_padded_height: Option<u8>, env_vars: &str) -> (Claim
         env_vars,
     );
 
+    // one process at a time: each of them wants the GPU's memory
+    static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _gpu = GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
     let mut prover = Command::new(env!("CARGO_BIN_EXE_triton-vm-cuda-neptune-prover"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
