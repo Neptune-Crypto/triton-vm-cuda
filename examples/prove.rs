@@ -56,6 +56,18 @@ fn main() {
     };
     let proof = prover.prove(&claim, &aet).unwrap();
     println!("GPU prover: {:?}", t.elapsed());
+    // `--repeat N` proves N more times, as a process that stays would.
+    let repeats = args
+        .iter()
+        .position(|arg| arg == "--repeat")
+        .map_or(0, |i| args[i + 1].parse::<usize>().unwrap());
+    for _ in 0..repeats {
+        drop(triton_vm_cuda::profiler::report());
+        let t = Instant::now();
+        let again = prover.prove(&claim, &aet).unwrap();
+        println!("GPU prover: {:?}", t.elapsed());
+        assert!(again == proof, "proofs differ between runs");
+    }
     println!("trace execution and GPU prover: {:?}", start.elapsed());
     print!("{}", triton_vm_cuda::profiler::report());
 

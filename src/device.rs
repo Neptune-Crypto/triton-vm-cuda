@@ -1139,6 +1139,33 @@ where
         work.as_ptr()
     }
 
+    /// Like [`Self::coset_of_columns`], with a buffer of its own if the
+    /// values are not kept, which the caller holds on to while the values
+    /// are in use. The buffer spans no more columns than the runs do.
+    pub fn coset_of_some_columns(
+        &self,
+        offset: BFieldElement,
+        context: &Context,
+        runs: &[(usize, usize)],
+    ) -> (*const u64, Option<Buf>) {
+        if let Some((_, values)) = self
+            .cached_cosets
+            .iter()
+            .find(|(cached, _)| *cached == offset)
+        {
+            return (values.as_ptr(), None);
+        }
+        let n = context.n();
+        let first = runs.iter().map(|&(start, _)| start).min().unwrap_or(0);
+        let end = runs.iter().map(|&(_, end)| end).max().unwrap_or(0);
+        let buffer = Buf::new((end - first).max(1) * n);
+        // Where the first column of the table would be, if it were there.
+        let values = buffer.as_ptr().wrapping_sub(first * n);
+        // SAFETY: the buffer holds the columns from `first` up to `end`.
+        unsafe { self.evaluate_columns_on_coset_at(offset, context, values, runs) };
+        (values.cast_const(), Some(buffer))
+    }
+
     /// Whether [`Self::two_cosets`] can have the values on both cosets at
     /// hand at the same time: that takes a second work buffer, which is
     /// allocated if there is room for it, unless the values on one of the
@@ -1394,8 +1421,26 @@ where
         work: &Buf,
         runs: &[(usize, usize)],
     ) {
+        assert!(work.len() >= self.num_base_columns * context.n());
+        // SAFETY: the buffer holds all columns.
+        unsafe { self.evaluate_columns_on_coset_at(offset, context, work.as_ptr(), runs) }
+    }
+
+    /// Like [`Self::evaluate_columns_on_coset`]. Column `c` goes to
+    /// `values + c * n`.
+    ///
+    /// # Safety
+    ///
+    /// For the columns of the runs, that must be memory to write to. For
+    /// other columns, it need not be.
+    unsafe fn evaluate_columns_on_coset_at(
+        &self,
+        offset: BFieldElement,
+        context: &Context,
+        values: *mut u64,
+        runs: &[(usize, usize)],
+    ) {
         let n = context.n();
-        assert!(work.len() >= self.num_base_columns * n);
         assert!(runs.iter().all(|&(_, end)| end <= self.num_base_columns));
         let scaling = CosetScaling::new(offset, context.log_n, &context.twiddles);
         // The trace zerofier, `X^n - 1`, is constant on the coset.
@@ -1409,7 +1454,7 @@ where
             unsafe {
                 ffi::gpu_ntt_dit(
                     self.coefficients.as_ptr().add(start * n),
-                    work.as_ptr().add(start * n),
+                    values.wrapping_add(start * n),
                     (end - start) as u64,
                     context.log_n as i32,
                     scaling.twiddles(&context.twiddles),

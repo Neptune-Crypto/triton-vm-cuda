@@ -46,19 +46,21 @@ pub struct GpuProver {
 }
 
 impl GpuProver {
-    /// How many cosets of the main table to keep in GPU memory, given the
-    /// memory that is free after uploading the main table.
+    /// How many cosets of the main table to keep in GPU memory, and how many
+    /// of the auxiliary table, given the memory that is free after uploading
+    /// the main table.
     fn num_cosets_to_cache(
         domains: ProverDomains,
         main_table: &DeviceTable<MasterMainTable>,
         context: &Context,
         reclaimable_bytes: usize,
-    ) -> usize {
+        num_trace_randomizers: usize,
+    ) -> (usize, usize) {
         if let Some(num_cosets) = std::env::var("TVM_CUDA_CACHED_COSETS")
             .ok()
             .and_then(|num_cosets| num_cosets.parse().ok())
         {
-            return num_cosets;
+            return (num_cosets, 0);
         }
 
         let bytes_per_element = size_of::<BFieldElement>();
@@ -78,12 +80,26 @@ impl GpuProver {
         // The copy of some of the main table's columns is gone by the time
         // the auxiliary table's work buffer is needed.
         let free = (crate::device::free_bytes() + reclaimable_bytes).saturating_sub(reserve);
-        if free >= num_quotient_cosets * coset_bytes {
-            return num_quotient_cosets;
+        if free < num_quotient_cosets * coset_bytes {
+            // Not all quotient cosets fit: the work buffer stays around.
+            return (free.saturating_sub(coset_bytes) / coset_bytes, 0);
         }
 
-        // Not all quotient cosets fit: the work buffer stays around.
-        free.saturating_sub(coset_bytes) / coset_bytes
+        // On its last coset, the quotient needs few columns, if it is
+        // derived there: the main table's values on that coset are not kept,
+        // which can leave room for the auxiliary table's values on others.
+        let is_derived =
+            crate::quotient::is_derivable(domains, num_quotient_cosets, num_trace_randomizers);
+        if !is_derived {
+            return (num_quotient_cosets, 0);
+        }
+        let num_main_cosets = num_quotient_cosets - 1;
+        let last_coset_bytes = crate::quotient::last_coset_main_columns_span()
+            * domains.trace.len()
+            * bytes_per_element;
+        let free = free.saturating_sub(num_main_cosets * coset_bytes + last_coset_bytes);
+        let num_aux_cosets = (free / aux_table_bytes).min(num_main_cosets);
+        (num_quotient_cosets, num_aux_cosets)
     }
 
     /// Report where the main table that the GPU created differs from the
@@ -245,16 +261,18 @@ impl GpuProver {
         // on. If there is memory to spare, the main table's values there are
         // kept, which also helps when opening rows.
         let quotient_coset_offsets = crate::quotient::coset_offsets(domains);
-        let num_cached_cosets = Self::num_cosets_to_cache(
+        let (num_cached_cosets, num_cached_aux_cosets) = Self::num_cosets_to_cache(
             domains,
             &gpu_main_table,
             &context,
             original_main_trace.len() * size_of::<BFieldElement>(),
-        )
-        .min(quotient_coset_offsets.len());
+            self.parameters.num_trace_randomizers,
+        );
+        let num_cached_cosets = num_cached_cosets.min(quotient_coset_offsets.len());
         if std::env::var("TVM_CUDA_VERBOSE").is_ok() {
             eprintln!(
-                "room for {num_cached_cosets} cosets; {:.1} GiB free, one coset is {:.1} GiB",
+                "room for {num_cached_cosets} cosets, and {num_cached_aux_cosets} of the \
+                 auxiliary table; {:.1} GiB free, one coset is {:.1} GiB",
                 crate::device::free_bytes() as f64 / (1u64 << 30) as f64,
                 (gpu_main_table.coset_len(&context) * 8) as f64 / (1u64 << 30) as f64,
             );
@@ -350,8 +368,13 @@ impl GpuProver {
             Some(derived_aux_columns),
         );
         drop(original_main_trace);
-        let mut aux_merkle_tree =
-            gpu_aux_table.fri_domain_merkle_tree(domains.fri, &context, &mut work_aux, &[], None);
+        let mut aux_merkle_tree = gpu_aux_table.fri_domain_merkle_tree(
+            domains.fri,
+            &context,
+            &mut work_aux,
+            &quotient_coset_offsets[..num_cached_aux_cosets],
+            None,
+        );
         if let Some(storage) = tree_storage.pop() {
             aux_merkle_tree.move_to_host(storage.join().expect("no panic"));
         }

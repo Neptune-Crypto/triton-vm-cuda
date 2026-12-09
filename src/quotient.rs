@@ -33,6 +33,46 @@ pub fn coset_offsets(domains: ProverDomains) -> Vec<BFieldElement> {
         .collect()
 }
 
+/// Whether the quotient can be derived on some cosets from its values on
+/// others, see [`Derivation`].
+pub fn is_derivable(
+    domains: ProverDomains,
+    num_cosets: usize,
+    num_trace_randomizers: usize,
+) -> bool {
+    let n = domains.trace.len();
+    let Some(sample_len) = domains.quotient_overflow.map(|domain| domain.len()) else {
+        return false;
+    };
+
+    // Constraints of degree `d` are over polynomials of degree
+    // `n + r - 1`. Divided by the transition zerofier, of degree `n - 1`,
+    // that makes for `d·(n + r - 1) - n + 2` coefficients, which is at
+    // most `sample_len` more than `(d - 1)·n` if this holds for the
+    // highest degree. That then also goes for the constraints that are
+    // divided by a zerofier of degree 1, with `d·n` in place of
+    // `(d - 1)·n`.
+    let Some(num_excess_coefficients) = num_trace_randomizers
+        .checked_sub(1)
+        .map(|r| AIR_MAX_DEGREE * r + 2)
+    else {
+        return false;
+    };
+    num_cosets == AIR_TAPES.len()
+        && sample_len <= n
+        && n.is_multiple_of(sample_len)
+        && num_excess_coefficients <= sample_len
+}
+
+/// How many columns the buffer spans that holds the main table's values on
+/// the quotient's last coset, if the quotient is derived there.
+pub fn last_coset_main_columns_span() -> usize {
+    let [main_columns, _] = AIR_TAPE_COLUMNS[AIR_TAPE_COLUMNS.len() - 1];
+    let first = main_columns.iter().map(|&(start, _)| start).min();
+    let end = main_columns.iter().map(|&(_, end)| end).max();
+    end.unwrap_or(0) - first.unwrap_or(0)
+}
+
 /// The randomized quotient segments. Mirrors
 /// `Prover::compute_quotient_segments_with_jit_lde`, followed by
 /// `Prover::quotient_segments_from_codeword` and
@@ -95,12 +135,19 @@ pub fn quotient_segments(
     // What is needed in any case gets its memory before anything that is
     // merely nice to have.
     let offsets = (0..num_cosets).map(coset_offset).collect::<Vec<_>>();
-    if !offsets.iter().all(|&o| gpu_main_table.coset_is_cached(o)) {
+    // The last coset's tape reads few columns, if the quotient is derived
+    // there: they get a buffer that is no larger than it has to be.
+    let is_frugal = |coset_index: usize| derivation.is_some() && coset_index + 1 == num_cosets;
+    let needs_work = |table_caches: &dyn Fn(BFieldElement) -> bool| {
+        (0..num_cosets).any(|i| !is_frugal(i) && !table_caches(offsets[i]))
+    };
+    if needs_work(&|offset| gpu_main_table.coset_is_cached(offset)) {
         work_main.get_or_insert_with(|| Buf::new(gpu_main_table.coset_len(context)));
     }
     if !offsets.iter().all(|&o| gpu_aux_table.coset_is_cached(o)) {
         work_aux.get_or_insert_with(|| Buf::new(gpu_aux_table.coset_len(context)));
     }
+    let mut frugal_buffer = None;
     let mut coset_index = 0;
     while coset_index < num_cosets {
         profiler!(start "poly evaluate");
@@ -130,7 +177,14 @@ pub fn quotient_segments(
                 None => AIR_TAPE_COLUMNS[0],
             };
             let offset = offsets[0];
-            let main = gpu_main_table.coset_of_columns(offset, context, work_main, main_columns);
+            let main = if is_frugal(coset_index) && work_main.is_none() {
+                let (main, buffer) =
+                    gpu_main_table.coset_of_some_columns(offset, context, main_columns);
+                frugal_buffer = buffer;
+                main
+            } else {
+                gpu_main_table.coset_of_columns(offset, context, work_main, main_columns)
+            };
             let aux = gpu_aux_table.coset_of_columns(offset, context, work_aux, aux_columns);
             vec![(main, aux)]
         };
@@ -173,7 +227,7 @@ pub fn quotient_segments(
             coset_index += 1;
         }
     }
-    drop((second_work_main, second_work_aux));
+    drop((second_work_main, second_work_aux, frugal_buffer));
     // The quotient's segments need room, and no table's values on a coset
     // are needed again soon.
     *work_main = None;
@@ -475,24 +529,11 @@ impl Derivation {
         num_cosets: usize,
         num_trace_randomizers: usize,
     ) -> Option<Self> {
-        let n = domains.trace.len();
-        let sample_len = domains.quotient_overflow?.len();
-
-        // Constraints of degree `d` are over polynomials of degree
-        // `n + r - 1`. Divided by the transition zerofier, of degree `n - 1`,
-        // that makes for `d·(n + r - 1) - n + 2` coefficients, which is at
-        // most `sample_len` more than `(d - 1)·n` if this holds for the
-        // highest degree. That then also goes for the constraints that are
-        // divided by a zerofier of degree 1, with `d·n` in place of
-        // `(d - 1)·n`.
-        let num_excess_coefficients = AIR_MAX_DEGREE * num_trace_randomizers.checked_sub(1)? + 2;
-        let is_derivable = num_cosets == AIR_TAPES.len()
-            && sample_len <= n
-            && n.is_multiple_of(sample_len)
-            && num_excess_coefficients <= sample_len;
-        if !is_derivable {
+        if !is_derivable(domains, num_cosets, num_trace_randomizers) {
             return None;
         }
+        let n = domains.trace.len();
+        let sample_len = domains.quotient_overflow?.len();
         Some(Self {
             class_values: [
                 Buf::try_new(3 * n)?,
