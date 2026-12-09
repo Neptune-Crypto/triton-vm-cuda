@@ -6,7 +6,7 @@ description = "CUDA prover for Triton VM"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-triton-vm = { path = "../triton-vm/triton-vm" }
+triton-vm = { git = "https://github.com/TritonVM/triton-vm.git", rev = "52634070c738551bed2d5c0f571a4798633d5b1c" }
 ndarray = "0.17"
 rayon = "1"
 strum = "0.27"
@@ -17,11 +17,11 @@ bincode = "1.3"
 serde_json = "1"
 
 [build-dependencies]
-air = { package = "triton-air", path = "../triton-vm/triton-air" }
-isa = { package = "triton-isa", path = "../triton-vm/triton-isa" }
+air = { package = "triton-air", git = "https://github.com/TritonVM/triton-vm.git", rev = "52634070c738551bed2d5c0f571a4798633d5b1c" }
+isa = { package = "triton-isa", git = "https://github.com/TritonVM/triton-vm.git", rev = "52634070c738551bed2d5c0f571a4798633d5b1c" }
 strum = "0.27"
-constraint-builder = { package = "triton-constraint-builder", path = "../triton-vm/triton-constraint-builder" }
-constraint-circuit = { package = "triton-constraint-circuit", path = "../triton-vm/triton-constraint-circuit" }
+constraint-builder = { package = "triton-constraint-builder", git = "https://github.com/TritonVM/triton-vm.git", rev = "52634070c738551bed2d5c0f571a4798633d5b1c" }
+constraint-circuit = { package = "triton-constraint-circuit", git = "https://github.com/TritonVM/triton-vm.git", rev = "52634070c738551bed2d5c0f571a4798633d5b1c" }
 twenty-first = "3.2.0"
 itertools = "0.14"
 

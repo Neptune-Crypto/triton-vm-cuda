@@ -352,23 +352,17 @@ fn main() {
         assert!(status.success(), "nvcc failed");
     };
 
-    // An optimized Tip5 implementation that is not part of this repository
-    // is used if it is present: the one that TVM_TIP5_CUDA points to, or
-    // else a copy in the directory `private`, which git ignores, or else the
-    // one in a neighboring repository.
+    // `TVM_TIP5_CUDA` names a file with another implementation of the Tip5
+    // permutation for the kernels to use; see the README.
     println!("cargo::rerun-if-env-changed=TVM_TIP5_CUDA");
-    println!("cargo::rerun-if-changed=private");
-    let tip5 = std::env::var("TVM_TIP5_CUDA").unwrap_or_else(|_| {
-        let candidates = [
-            "private/pow_solver.cu",
-            "../neptune-core/neptune-guesser/cuda/pow_solver.cu",
-        ];
-        let existing = candidates.into_iter().find(|path| Path::new(path).exists());
-        existing.unwrap_or_default().into()
-    });
+    let tip5 = std::env::var("TVM_TIP5_CUDA").unwrap_or_default();
+    assert!(
+        tip5.is_empty() || Path::new(&tip5).exists(),
+        "TVM_TIP5_CUDA names a file that does not exist: {tip5}"
+    );
     let kernels_object = format!("{out_dir}/kernels.o");
     let mut command = nvcc();
-    if !tip5.is_empty() && Path::new(&tip5).exists() {
+    if !tip5.is_empty() {
         let tip5 = std::fs::canonicalize(&tip5).unwrap();
         println!("cargo::rerun-if-changed={}", tip5.display());
         command.arg(format!("-DTVM_TIP5_INCLUDE=\"{}\"", tip5.display()));

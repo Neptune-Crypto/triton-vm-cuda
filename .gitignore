@@ -1,2 +1,5 @@
 /target
+
+# local settings, such as the file that TVM_TIP5_CUDA names
+/.cargo/
 /private/
