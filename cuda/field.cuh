@@ -53,14 +53,40 @@ __device__ __forceinline__ u64 mont_mul(u64 a, u64 b) {
     return result;
 #endif
 }
+// a - b mod P, canonical for canonical inputs: if the difference borrows, P
+// is added, which is the same as subtracting 2^32 - 1. The borrow travels in
+// the carry flag, like the carries in `mont_mul`.
+__device__ __forceinline__ u64 fsub(u64 a, u64 b) {
+#ifdef TVM_PLAIN_ADD
+    u64 x = a - b;
+    return a < b ? x + P : x;
+#else
+    u64 result;
+    asm("{\n\t"
+        ".reg .u32 a0, a1, b0, b1, r0, r1, m;\n\t"
+        "mov.b64 {a0, a1}, %1;\n\t"
+        "mov.b64 {b0, b1}, %2;\n\t"
+        "sub.cc.u32 r0, a0, b0;\n\t"
+        "subc.cc.u32 r1, a1, b1;\n\t"
+        "subc.u32 m, 0, 0;\n\t"       // 0, or 2^32 - 1 if the difference borrowed
+        "sub.cc.u32 r0, r0, m;\n\t"
+        "subc.u32 r1, r1, 0;\n\t"
+        "mov.b64 %0, {r0, r1};\n\t"
+        "}"
+        : "=l"(result)
+        : "l"(a), "l"(b));
+    return result;
+#endif
+}
+// a + b mod P: a - (P - b), where P - b is b's negative.
 __device__ __forceinline__ u64 fadd(u64 a, u64 b) {
+#ifdef TVM_PLAIN_ADD
     u64 t = P - b;
     u64 x = a - t;
     return a < t ? x + P : x;
-}
-__device__ __forceinline__ u64 fsub(u64 a, u64 b) {
-    u64 x = a - b;
-    return a < b ? x + P : x;
+#else
+    return fsub(a, P - b);
+#endif
 }
 
 
