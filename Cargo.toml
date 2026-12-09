@@ -12,6 +12,7 @@ rust-version = "1.89"
 authors = ["Triton Software AG"]
 license = "MIT OR Apache-2.0"
 homepage = "https://triton-vm.org/"
+repository = "https://github.com/Neptune-Crypto/triton-vm-cuda"
 readme = "README.md"
 
 [dependencies]
