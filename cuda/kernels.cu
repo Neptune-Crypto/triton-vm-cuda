@@ -1520,6 +1520,15 @@ static NttPlan ntt_plan(int log_n, u64 ncols) {
     return plan;
 }
 
+// Rows to columns: out[c * out_stride + out_offset + r] = in[r * ncols + c].
+__global__ void k_columns_of_rows(const u64 *in, u64 nrows, u64 ncols, u64 *out, u64 out_stride,
+                                  u64 out_offset) {
+    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= nrows * ncols) return;
+    u64 c = t / nrows, r = t % nrows;
+    out[c * out_stride + out_offset + r] = in[r * ncols + c];
+}
+
 // out[t] = base^e, where `e` is `t` with its `log_len` bits reversed, shifted
 // left by `shift`.
 __global__ void k_powers_bitrev(u64 *out, int log_len, int shift, u64 base) {
@@ -1545,6 +1554,11 @@ u64 gpu_free_bytes() {
     return free_bytes;
 }
 void gpu_sync() { CHK(cudaDeviceSynchronize()); }
+void gpu_columns_of_rows(const u64 *in, u64 nrows, u64 ncols, u64 *out, u64 out_stride,
+                         u64 out_offset) {
+    k_columns_of_rows<<<grid(nrows * ncols), 256>>>(in, nrows, ncols, out, out_stride, out_offset);
+    CHK(cudaDeviceSynchronize());
+}
 void gpu_hash_rows(const u64 *cols, int ncols, u64 nrows, u64 *out, u64 one, u64 out_stride,
                    u64 out_offset) {
     k_hash_rows<<<grid(nrows), 256>>>(cols, ncols, nrows, out, one, out_stride, out_offset);

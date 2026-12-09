@@ -636,23 +636,30 @@ impl Derivation {
         // The classes' values in the sample points: the kernel sees a table
         // whose first half are the rows in those points, and whose second
         // half are the rows that follow them.
-        let main_columns = (0..rows_main[0].ncols())
-            .flat_map(|column| rows_main.map(|rows| rows.column(column)))
-            .flat_map(|column| column.into_iter().copied())
-            .collect::<Vec<_>>();
-        let aux_columns = (0..rows_aux[0].ncols())
-            .flat_map(|column| [0, 1, 2].map(|k| (column, k)))
-            .flat_map(|(column, k)| {
-                rows_aux
-                    .map(|rows| rows.column(column))
-                    .into_iter()
-                    .flat_map(move |column| column.into_iter().map(move |x| x.coefficients[k]))
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        let (main_columns, aux_columns) = (
-            Buf::from_slice(&main_columns),
-            Buf::from_slice(&aux_columns),
+        let num_rows = 2 * sample_len;
+        let columns_of = |rows: [&[BFieldElement]; 2]| {
+            let num_columns = rows[0].len() / sample_len;
+            let columns = Buf::new(num_columns * num_rows);
+            for (half, rows) in rows.into_iter().enumerate() {
+                let rows = Buf::from_slice(rows);
+                // SAFETY: the buffers have the lengths the kernel assumes.
+                unsafe {
+                    ffi::gpu_columns_of_rows(
+                        rows.as_ptr(),
+                        sample_len as u64,
+                        num_columns as u64,
+                        columns.as_ptr(),
+                        num_rows as u64,
+                        (half * sample_len) as u64,
+                    );
+                }
+            }
+            columns
+        };
+        let row_major = "rows must be in row-major order";
+        let main_columns = columns_of(rows_main.map(|rows| rows.as_slice().expect(row_major)));
+        let aux_columns = columns_of(
+            rows_aux.map(|rows| x_field_element::as_flat_slice(rows.as_slice().expect(row_major))),
         );
         let sample_generator = BFieldElement::primitive_root_of_unity(sample_len as u64).unwrap();
         let sample_points = Buf::powers(sample_generator, sample_len);

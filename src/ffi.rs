@@ -12,6 +12,15 @@ unsafe extern "C" {
     pub fn gpu_free_bytes() -> u64;
     pub fn gpu_upload(dev: *mut u64, host: *const u64, bytes: u64);
     pub fn gpu_download(host: *mut u64, dev: *const u64, bytes: u64);
+    /// Rows to columns: `out[c * out_stride + out_offset + r] = in[r * ncols + c]`.
+    pub fn gpu_columns_of_rows(
+        r#in: *const u64,
+        nrows: u64,
+        ncols: u64,
+        out: *mut u64,
+        out_stride: u64,
+        out_offset: u64,
+    );
     pub fn gpu_hash_rows(
         cols: *const u64,
         ncols: i32,
