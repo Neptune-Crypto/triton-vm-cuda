@@ -38,6 +38,10 @@ use crate::tapes::*;
 #[derive(Debug, Copy, Clone)]
 pub struct GpuProver {
     pub parameters: Stark,
+
+    /// The seed for all the randomness that goes into a proof. The proofs
+    /// are zero-knowledge only as long as nobody else knows the seed, and a
+    /// seed must not be used for more than one proof.
     pub randomness_seed: [u8; 32],
 }
 

@@ -35,7 +35,7 @@ GPU's memory. The [prover that stays](#the-prover-that-stays) avoids both.
 - The CUDA toolkit with `nvcc`, at `/usr/local/cuda` or wherever `CUDA_HOME` points. Version
   13.3 is the one that has been used. The kernels are compiled for the GPU of the machine that
   builds them.
-- A Rust toolchain that Triton VM builds with.
+- The Rust toolchain that `rust-toolchain.toml` names, which is Triton VM's.
 
 ## Building and testing
 
@@ -72,6 +72,9 @@ let prover = GpuProver {
 };
 let proof = prover.prove(&claim, &aet)?;
 ```
+
+The proofs are zero-knowledge only as long as the seed is random, secret, and used for a single
+proof.
 
 One proof is produced at a time; concurrent calls wait for each other. Errors of the GPU, such
 as running out of memory, abort the process: they are not returned.
@@ -171,7 +174,6 @@ specific to it:
 
 - One GPU.
 - Only the default parameters of `Stark` have been tried.
-- No continuous integration: the tests need a GPU.
 
 ## License
 

@@ -1,4 +1,34 @@
-//! CUDA prover for Triton VM.
+//! A prover for [Triton VM](triton_vm) that runs on an NVIDIA GPU.
+//!
+//! Triton VM runs the program and records the execution trace on the CPU;
+//! [`GpuProver`](prover::GpuProver) does the rest on the GPU. Its proofs are
+//! those of Triton VM's own prover: for the same randomness seed, the two
+//! provers produce the same proof.
+//!
+//! ```no_run
+//! use triton_vm::prelude::*;
+//! use triton_vm_cuda::prover::GpuProver;
+//!
+//! let program = triton_program!(read_io 1 push 3 mul write_io 1 halt);
+//! let input = vec![bfe!(14)];
+//! let (aet, output) =
+//!     VM::trace_execution(program.clone(), input.clone().into(), NonDeterminism::default())
+//!         .unwrap();
+//! let claim = Claim::about_program(&program)
+//!     .with_input(input)
+//!     .with_output(output);
+//!
+//! let prover = GpuProver {
+//!     parameters: Stark::default(),
+//!     // anything that nobody else knows
+//!     randomness_seed: [0; 32],
+//! };
+//! let proof = prover.prove(&claim, &aet).unwrap();
+//! assert!(triton_vm::verify(Stark::default(), &claim, &proof));
+//! ```
+//!
+//! The other modules are the prover's parts. [`service`] is a prover that
+//! stays: a process that holds the GPU and proves for whoever asks.
 
 pub mod create;
 pub mod device;
