@@ -28,7 +28,13 @@ fn prover_that_stays_proves_and_reports_errors() {
     let failing_program = triton_program!(push 0 assert halt);
     let request = Request::new(failing_program, vec![], Default::default());
     let error = service::prove(&socket, &request).unwrap().unwrap_err();
-    assert!(error.contains("assertion failed"), "{error}");
+    assert!(error.to_string().contains("assertion failed"), "{error}");
+
+    // The execution's padded height is 2^8: no proof if that is not wanted.
+    let mut request = Request::new(program.clone(), vec![bfe!(7)], Default::default());
+    request.log2_padded_heights = !(1 << 8);
+    let failure = service::prove(&socket, &request).unwrap().unwrap_err();
+    assert_eq!(service::Failure::PaddedHeight(8), failure);
 
     // The prover is still there.
     let request = Request::new(program, vec![bfe!(7)], Default::default());

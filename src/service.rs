@@ -37,6 +37,11 @@ pub struct Request {
     /// else knows are not zero-knowledge: `None`, which lets the prover pick
     /// a seed, is right for anything but tests.
     pub randomness_seed: Option<[u8; 32]>,
+
+    /// The padded heights that a proof is wanted for: bit `i` is set if the
+    /// execution may have a padded height of 2^i. For any other padded
+    /// height, the answer is [`Failure::PaddedHeight`].
+    pub log2_padded_heights: u64,
 }
 
 impl Request {
@@ -51,6 +56,7 @@ impl Request {
             non_determinism,
             parameters: Stark::default(),
             randomness_seed: None,
+            log2_padded_heights: u64::MAX,
         }
     }
 }
@@ -62,8 +68,41 @@ pub struct Proven {
     pub proof: Proof,
 }
 
-/// The error is that of running the program or of proving, as text.
-pub type Response = Result<Proven, String>;
+/// Why there is no proof.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Failure {
+    /// The execution has the given padded height, as a binary logarithm,
+    /// which the request does not want a proof for, or which the GPU cannot
+    /// handle; see [`max_log2_padded_height`].
+    PaddedHeight(u8),
+
+    /// The error of running the program or of proving, as text.
+    Error(String),
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PaddedHeight(log2) => write!(f, "no proof for padded height 2^{log2}"),
+            Self::Error(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+pub type Response = Result<Proven, Failure>;
+
+/// The largest padded height the GPU prover takes on, as a binary logarithm.
+///
+/// A GPU with 48 GB of memory can prove executions of padded height 2^22;
+/// half the height takes about half the memory. `TVM_CUDA_MAX_LOG2_PADDED_HEIGHT`
+/// overrides the default, for GPUs with less memory, or more.
+pub fn max_log2_padded_height() -> u8 {
+    const DEFAULT: u8 = 22;
+    std::env::var("TVM_CUDA_MAX_LOG2_PADDED_HEIGHT")
+        .ok()
+        .and_then(|max| max.parse().ok())
+        .unwrap_or(DEFAULT)
+}
 
 /// Where the prover listens unless told otherwise: in the user's runtime
 /// directory, which only that user can access, or else in the directory for
@@ -138,22 +177,34 @@ fn serve_connection(mut stream: UnixStream) -> io::Result<()> {
     Ok(())
 }
 
-fn run_and_prove(request: Request) -> Response {
+/// Runs the program and proves its execution on the GPU, in this process.
+pub fn run_and_prove(request: Request) -> Response {
     let Request {
         program,
         public_input,
         non_determinism,
         parameters,
         randomness_seed,
+        log2_padded_heights,
     } = request;
     let verbose = std::env::var("TVM_CUDA_VERBOSE").is_ok();
     let start = std::time::Instant::now();
 
     let claim = Claim::about_program(&program).with_input(public_input.clone());
     let (aet, output) = VM::trace_execution(program, public_input.into(), non_determinism)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| Failure::Error(error.to_string()))?;
     let claim = claim.with_output(output);
     let trace_time = start.elapsed();
+
+    let log2_padded_height = aet.padded_height().ilog2() as u8;
+    let is_wanted = log2_padded_heights
+        .checked_shr(log2_padded_height.into())
+        .unwrap_or(0)
+        & 1
+        == 1;
+    if !is_wanted || log2_padded_height > max_log2_padded_height() {
+        return Err(Failure::PaddedHeight(log2_padded_height));
+    }
 
     let prover = GpuProver {
         parameters,
@@ -161,11 +212,10 @@ fn run_and_prove(request: Request) -> Response {
     };
     let proof = prover
         .prove(&claim, &aet)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| Failure::Error(error.to_string()))?;
     // The profile is kept per thread and grows until it is read.
     let profile = crate::profiler::report();
     if verbose {
-        let log2_padded_height = aet.padded_height().ilog2();
         eprintln!(
             "proved an execution of padded height 2^{log2_padded_height} in {:?}, \
              of which {trace_time:?} for the trace",
