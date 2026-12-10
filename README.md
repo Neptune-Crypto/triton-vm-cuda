@@ -15,8 +15,8 @@ Measured on an RTX 6000 Ada (48 GB) next to a CPU with 192 threads, for the prog
 
 | Padded height | Triton VM 9.1.0, trace and proof | This prover, proof | This prover, trace and proof |
 |---------------|----------------------------------|--------------------|------------------------------|
-| 2^21          | 7.9 s                            | 2.3 s              | 2.6 s                        |
-| 2^22          | not measured                     | 6.2 s              | 6.6 s                        |
+| 2^21          | 7.9 s                            | 2.4 s              | 2.5 s                        |
+| 2^22          | not measured                     | 5.0 s              | 5.3 s                        |
 
 The GPU runs at its power limit throughout a proof, so a card with a higher limit is faster for
 that alone. About half of the time is spent hashing; see [Tip5](#tip5) below.
@@ -170,8 +170,8 @@ specific to it:
 - The transforms work on one column at a time, with all passes over a column before the next
   one, on two streams: a column fits the GPU's cache, a table does not.
 - All buffers come out of one allocation of the GPU's memory, made while the program runs.
-  If memory is short, cosets are not kept, and Merkle trees wait in host memory until rows are
-  opened.
+  If memory is short, cosets are not kept, and the leafs of Merkle trees wait in host memory
+  until rows are opened.
 
 ## Limitations
 
