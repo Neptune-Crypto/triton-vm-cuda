@@ -637,8 +637,6 @@ impl GpuProver {
         }
 
         profiler!(start "open trace leafs");
-        main_merkle_tree.restore();
-        aux_merkle_tree.restore();
         // Open leafs of zipped codewords at indicated positions
         let main_row_err = |row: Vec<_>| ProvingError::TableRowConversionError {
             expected_len: MasterMainTable::NUM_COLUMNS,

@@ -264,6 +264,36 @@ impl Buf {
         })
     }
 
+    /// Shrinks the buffer to the last `len` elements of its allocation, up
+    /// to rounding, and frees what comes before them. Returns by how many
+    /// elements the buffer's start has moved: whatever is to stay must be
+    /// that far into the buffer beforehand. A buffer that is not part of
+    /// the arena cannot shrink, and stays as it is.
+    pub fn keep_end(&mut self, len: usize) -> usize {
+        let capacity = Arena::round_up(len);
+        if !self.is_in_arena || capacity >= self.capacity {
+            return 0;
+        }
+        let num_freed = self.capacity - capacity;
+        let mut arena = ARENA.lock().unwrap();
+        let arena = arena.as_mut().expect("the arena outlives its buffers");
+        arena.free(self.ptr as usize, num_freed);
+        // SAFETY: still within the allocation.
+        self.ptr = unsafe { self.ptr.add(num_freed) };
+        self.capacity = capacity;
+        self.len = len;
+        num_freed
+    }
+
+    /// How far [`Self::keep_end`] would move the buffer's start.
+    pub fn keep_end_offset(&self, len: usize) -> usize {
+        let capacity = Arena::round_up(len);
+        if !self.is_in_arena || capacity >= self.capacity {
+            return 0;
+        }
+        self.capacity - capacity
+    }
+
     /// Like [`Self::new`], at the end of the free memory: for a buffer that
     /// will be freed while buffers that are allocated after it stay, or that
     /// stays while buffers that are allocated before it are freed. Either
@@ -2071,9 +2101,39 @@ pub struct DeviceMerkleTree {
     nodes: Buf,
     num_leafs: usize,
 
-    /// The leafs and the root, while the tree is
+    /// What is left of the tree while most of it is
     /// [off the GPU](Self::move_to_host).
-    host_leafs: Option<(HostBuffer, Digest)>,
+    parked: Option<ParkedTree>,
+}
+
+/// A Merkle tree whose leafs are in host memory, and of whose inner nodes
+/// only those of the upper levels are still in GPU memory: the few nodes of
+/// the levels in between that are asked for are computed from the leafs.
+#[derive(Debug)]
+struct ParkedTree {
+    leafs: HostBuffer,
+
+    /// The nodes with an index below this are still in GPU memory.
+    num_kept_nodes: usize,
+    num_leafs: usize,
+}
+
+impl ParkedTree {
+    /// The inner nodes of this many levels above the leafs are not kept.
+    const NUM_LEVELS_NOT_KEPT: usize = 4;
+
+    /// A node that is not kept.
+    fn node(&self, index: usize) -> Digest {
+        if let Some(leaf_index) = index.checked_sub(self.num_leafs) {
+            let leaf = &self.leafs.0[leaf_index * Digest::LEN..][..Digest::LEN];
+            let mut digest = Digest::default();
+            for (element, &word) in digest.0.iter_mut().zip(leaf) {
+                *element = BFieldElement::from_raw_u64(word);
+            }
+            return digest;
+        }
+        Tip5::hash_pair(self.node(2 * index), self.node(2 * index + 1))
+    }
 }
 
 impl DeviceMerkleTree {
@@ -2086,7 +2146,7 @@ impl DeviceMerkleTree {
         Self {
             nodes,
             num_leafs,
-            host_leafs: None,
+            parked: None,
         }
     }
 
@@ -2130,39 +2190,63 @@ impl DeviceMerkleTree {
         num_leafs * Digest::LEN
     }
 
-    /// Frees the tree's GPU memory until the tree is
-    /// [restored](Self::restore): the leafs wait in the given buffer, the
-    /// inner nodes are computed again.
+    /// Frees most of the tree's GPU memory: the leafs go to the given
+    /// buffer, and only the upper levels' nodes stay.
     pub fn move_to_host(&mut self, mut storage: HostBuffer) {
-        assert!(self.host_leafs.is_none());
+        assert!(self.parked.is_none());
         assert!(storage.0.len() >= Self::host_len(self.num_leafs));
         let num_bytes = 8 * Self::host_len(self.num_leafs) as u64;
         // SAFETY: both buffers hold the leafs.
         unsafe { ffi::gpu_download(storage.0.as_mut_ptr(), self.leafs_ptr(), num_bytes) };
-        self.host_leafs = Some((storage, self.root()));
-        self.nodes = Buf::new(1);
-    }
 
-    /// Undoes [`Self::move_to_host`], if that happened.
-    pub fn restore(&mut self) {
-        let Some((storage, _)) = self.host_leafs.take() else {
-            return;
+        // The nodes that stay move to the end of the tree's memory: what is
+        // freed is then next to the memory that is free already.
+        let num_kept_nodes = (self.num_leafs >> ParkedTree::NUM_LEVELS_NOT_KEPT).max(2);
+        let kept_len = num_kept_nodes * Digest::LEN;
+        let offset = self.nodes.keep_end_offset(kept_len);
+        let num_kept_nodes = if offset >= kept_len {
+            // SAFETY: the two ranges are within the buffer, and apart.
+            unsafe {
+                let nodes = self.nodes.as_ptr();
+                ffi::gpu_copy(nodes.add(offset), nodes, 8 * kept_len as u64);
+            }
+            assert_eq!(offset, self.nodes.keep_end(kept_len));
+            num_kept_nodes
+        } else if 2 * kept_len <= self.nodes.len() {
+            // The tree's memory cannot shrink: the nodes move elsewhere.
+            let kept_nodes = Buf::new(kept_len);
+            // SAFETY: both buffers hold the nodes that stay.
+            unsafe {
+                ffi::gpu_copy(
+                    kept_nodes.as_ptr(),
+                    self.nodes.as_ptr(),
+                    8 * kept_len as u64,
+                )
+            };
+            self.nodes = kept_nodes;
+            num_kept_nodes
+        } else {
+            // a tree that small stays, but for its leafs
+            self.num_leafs
         };
-        self.nodes = Buf::new_at_end(2 * self.num_leafs * Digest::LEN);
-        let num_bytes = 8 * Self::host_len(self.num_leafs) as u64;
-        // SAFETY: both buffers hold the leafs.
-        unsafe { ffi::gpu_upload(self.leafs_ptr(), storage.0.as_ptr(), num_bytes) };
-        self.build();
+        self.parked = Some(ParkedTree {
+            leafs: storage,
+            num_kept_nodes,
+            num_leafs: self.num_leafs,
+        });
     }
 
-    fn nodes(&self, node_indices: &[u64]) -> Vec<Digest> {
-        assert!(self.host_leafs.is_none(), "the tree must be on the GPU");
+    /// The nodes with the given indices, all of which are in the buffer.
+    fn gather(nodes: &Buf, node_indices: &[u64]) -> Vec<Digest> {
+        if node_indices.is_empty() {
+            return vec![];
+        }
         let indices = Buf::from_raw(node_indices);
         let gathered = Buf::new(node_indices.len() * Digest::LEN);
         // SAFETY: the buffers have the lengths the kernel assumes.
         unsafe {
             ffi::gpu_gather_digests(
-                self.nodes.as_ptr(),
+                nodes.as_ptr(),
                 indices.as_ptr(),
                 node_indices.len() as u64,
                 gathered.as_ptr(),
@@ -2173,10 +2257,27 @@ impl DeviceMerkleTree {
         digests
     }
 
+    fn nodes(&self, node_indices: &[u64]) -> Vec<Digest> {
+        let Some(parked) = &self.parked else {
+            return Self::gather(&self.nodes, node_indices);
+        };
+        let is_kept = |index: u64| index < parked.num_kept_nodes as u64;
+        let kept_indices = node_indices
+            .iter()
+            .copied()
+            .filter(|&index| is_kept(index))
+            .collect::<Vec<_>>();
+        let mut kept_nodes = Self::gather(&self.nodes, &kept_indices).into_iter();
+        node_indices
+            .iter()
+            .map(|&index| match is_kept(index) {
+                true => kept_nodes.next().expect("kept nodes were gathered"),
+                false => parked.node(index as usize),
+            })
+            .collect()
+    }
+
     pub fn root(&self) -> Digest {
-        if let Some((_, root)) = &self.host_leafs {
-            return *root;
-        }
         self.nodes(&[1])[0]
     }
 
