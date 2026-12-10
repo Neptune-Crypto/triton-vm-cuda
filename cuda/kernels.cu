@@ -1879,19 +1879,21 @@ void gpu_inner_products(const u64 *coefs, u64 ncols, u64 n, u64 block_len, const
                         int npoints, int vecs_are_powers, u64 *scratch, u64 *out) {
     if (npoints > 4) abort();
     u64 num_blocks = n / block_len;
-    // the binary logarithm of the length of the table of powers that
-    // `k_inner_products_of_powers` uses
-    const int LOG_TABLE_LEN = 10;
     int log_n = 0;
     while ((1ull << log_n) < n) log_n++;
-    if (vecs_are_powers && npoints <= 2 && log_n >= LOG_TABLE_LEN + 8 &&
-        (n >> LOG_TABLE_LEN) / 256 <= num_blocks) {
-        const int h = log_n - LOG_TABLE_LEN;
-        // the table lives at the end of the scratch space, which is large
-        // enough for both
-        num_blocks = (1ull << h) / 256;
+    // The table of powers that `k_inner_products_of_powers` uses has up to
+    // 2^10 entries, and a block of its threads something to do each.
+    const int MAX_LOG_TABLE_LEN = 10, MIN_LOG_TABLE_LEN = 4;
+    const int h = log_n - MAX_LOG_TABLE_LEN > 8 ? log_n - MAX_LOG_TABLE_LEN : 8;
+    const u64 table_len = n >> h;
+    // the table lives at the end of the scratch space, if that is large
+    // enough for both
+    const u64 num_blocks_of_powers = (1ull << h) / 256;
+    const bool has_room = ncols * num_blocks_of_powers + table_len <= ncols * num_blocks;
+    if (vecs_are_powers && npoints <= 2 && log_n >= h + MIN_LOG_TABLE_LEN && has_room) {
+        num_blocks = num_blocks_of_powers;
         u64 *table = scratch + 3 * num_blocks * ncols * npoints;
-        k_every_nth_power<<<grid(3 * npoints << LOG_TABLE_LEN), 256>>>(vecs, n, h, npoints, table);
+        k_every_nth_power<<<grid(3 * npoints * table_len), 256>>>(vecs, n, h, npoints, table);
         if (npoints == 1)
             k_inner_products_of_powers<1><<<(unsigned)(ncols * num_blocks), 256>>>(
                 coefs, ncols, log_n, h, table, vecs, scratch);
