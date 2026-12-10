@@ -13,6 +13,8 @@ unsafe extern "C" {
     pub fn gpu_upload(dev: *mut u64, host: *const u64, bytes: u64);
     /// Like [`gpu_upload`], without holding up the kernels of other threads.
     pub fn gpu_upload_concurrently(dev: *mut u64, host: *const u64, bytes: u64);
+    /// Like [`gpu_download`], without holding up the kernels of other threads.
+    pub fn gpu_download_concurrently(host: *mut u64, dev: *const u64, bytes: u64);
     pub fn gpu_download(host: *mut u64, dev: *const u64, bytes: u64);
     /// Rows to columns: `out[c * out_stride + out_offset + r] = in[r * ncols + c]`.
     pub fn gpu_columns_of_rows(

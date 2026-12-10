@@ -2192,12 +2192,20 @@ impl DeviceMerkleTree {
 
     /// Frees most of the tree's GPU memory: the leafs go to the given
     /// buffer, and only the upper levels' nodes stay.
-    pub fn move_to_host(&mut self, mut storage: HostBuffer) {
+    ///
+    /// If this happens on a thread other than the one that keeps the GPU
+    /// busy, the leafs are to be downloaded `concurrently`: that takes
+    /// longer, but does not hold up the other thread.
+    pub fn move_to_host(&mut self, mut storage: HostBuffer, concurrently: bool) {
         assert!(self.parked.is_none());
         assert!(storage.0.len() >= Self::host_len(self.num_leafs));
         let num_bytes = 8 * Self::host_len(self.num_leafs) as u64;
+        let download = match concurrently {
+            true => ffi::gpu_download_concurrently,
+            false => ffi::gpu_download,
+        };
         // SAFETY: both buffers hold the leafs.
-        unsafe { ffi::gpu_download(storage.0.as_mut_ptr(), self.leafs_ptr(), num_bytes) };
+        unsafe { download(storage.0.as_mut_ptr(), self.leafs_ptr(), num_bytes) };
 
         // The nodes that stay move to the end of the tree's memory: what is
         // freed is then next to the memory that is free already.

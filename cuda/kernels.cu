@@ -2,17 +2,18 @@
 
 #include <atomic>
 
-// An upload that another thread makes while this one goes on with kernels
-// has a stream of its own, which does not hold up the others.
-static std::atomic<int> g_num_concurrent_uploads{0};
+// A copy between host and GPU memory that another thread makes while this
+// one goes on with kernels has a stream of its own, which does not hold up
+// the others.
+static std::atomic<int> g_num_concurrent_copies{0};
 static const int NTT_MAX_STREAMS = 2;
 static cudaStream_t g_ntt_streams[NTT_MAX_STREAMS];
 static bool g_ntt_streams_are_created = false;
 
-// Waits for all kernels: for everything, or, while an upload is under way
+// Waits for all kernels: for everything, or, while such a copy is under way
 // on another thread, for everything but that.
 static cudaError_t synchronize() {
-    if (g_num_concurrent_uploads.load() == 0) return cudaDeviceSynchronize();
+    if (g_num_concurrent_copies.load() == 0) return cudaDeviceSynchronize();
     if (g_ntt_streams_are_created) {
         for (int i = 0; i < NTT_MAX_STREAMS; i++) {
             cudaError_t error = cudaStreamSynchronize(g_ntt_streams[i]);
@@ -1571,8 +1572,9 @@ void gpu_init(const unsigned char *lut, const u64 *rc, const u32 *mds) {
 u64 *gpu_alloc(u64 bytes) { void *p; CHK(cudaMalloc(&p, bytes)); return (u64 *)p; }
 void gpu_free(u64 *p) { CHK(cudaFree(p)); }
 void gpu_upload(u64 *dev, const u64 *host, u64 bytes) { CHK(cudaMemcpy(dev, host, bytes, cudaMemcpyHostToDevice)); }
-// Like `gpu_upload`, without holding up the kernels of other threads.
-void gpu_upload_concurrently(u64 *dev, const u64 *host, u64 bytes) {
+// A copy between host and GPU memory that does not hold up the kernels of
+// other threads.
+static void copy_concurrently(void *to, const void *from, u64 bytes, cudaMemcpyKind kind) {
     static std::atomic<cudaStream_t> stream{nullptr};
     cudaStream_t own = stream.load();
     if (!own) {
@@ -1581,17 +1583,24 @@ void gpu_upload_concurrently(u64 *dev, const u64 *host, u64 bytes) {
         if (stream.compare_exchange_strong(own, created)) own = created;
         else CHK(cudaStreamDestroy(created));
     }
-    g_num_concurrent_uploads++;
-    // The driver serves one thread at a time, and an upload from pageable
-    // memory keeps it busy: short uploads let the other thread have its turn.
+    g_num_concurrent_copies++;
+    // The driver serves one thread at a time, and a copy from or to pageable
+    // memory keeps it busy: short copies let the other thread have its turn.
     const u64 CHUNK = 1 << 21;
     for (u64 done = 0; done < bytes; done += CHUNK) {
         const u64 len = bytes - done < CHUNK ? bytes - done : CHUNK;
-        CHK(cudaMemcpyAsync((char *)dev + done, (const char *)host + done, len,
-                            cudaMemcpyHostToDevice, own));
+        CHK(cudaMemcpyAsync((char *)to + done, (const char *)from + done, len, kind, own));
         CHK(cudaStreamSynchronize(own));
     }
-    g_num_concurrent_uploads--;
+    g_num_concurrent_copies--;
+}
+// Like `gpu_upload` and `gpu_download`, for a thread other than the one
+// that keeps the GPU busy in the meantime.
+void gpu_upload_concurrently(u64 *dev, const u64 *host, u64 bytes) {
+    copy_concurrently(dev, host, bytes, cudaMemcpyHostToDevice);
+}
+void gpu_download_concurrently(u64 *host, const u64 *dev, u64 bytes) {
+    copy_concurrently(host, dev, bytes, cudaMemcpyDeviceToHost);
 }
 void gpu_download(u64 *host, const u64 *dev, u64 bytes) { CHK(cudaMemcpy(host, dev, bytes, cudaMemcpyDeviceToHost)); }
 u64 gpu_free_bytes() {

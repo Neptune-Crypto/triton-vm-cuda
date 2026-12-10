@@ -309,16 +309,23 @@ impl GpuProver {
             &quotient_coset_offsets[..num_cached_cosets],
             Some(main_merkle_tree),
         );
-        let mut main_merkle_tree = main_merkle_tree;
-        if let Some(storage) = tree_storage.pop() {
-            main_merkle_tree.move_to_host(storage.join().expect("no panic"));
-        }
+        let main_merkle_root = main_merkle_tree.root();
+        // The tree makes room while the auxiliary table is created, which
+        // does not take the tree's memory yet.
+        let mut main_merkle_tree = Some(main_merkle_tree);
+        let moving_main_merkle_tree = tree_storage.pop().map(|storage| {
+            let mut tree = main_merkle_tree.take().expect("the tree is there");
+            std::thread::spawn(move || {
+                tree.move_to_host(storage.join().expect("no panic"), true);
+                tree
+            })
+        });
         // only needed again for the quotient, if at all
         work_main = None;
         profiler!(stop "Merkle tree");
 
         profiler!(start "Fiat-Shamir" ("hash"));
-        proof_stream.enqueue(ProofItem::MerkleRoot(main_merkle_tree.root()));
+        proof_stream.enqueue(ProofItem::MerkleRoot(main_merkle_root));
         let challenges = proof_stream.sample_scalars(Challenges::SAMPLE_COUNT);
         let challenges = Challenges::new(challenges, claim);
         profiler!(stop "Fiat-Shamir");
@@ -368,6 +375,10 @@ impl GpuProver {
             Some(derived_aux_columns),
         );
         drop(original_main_trace);
+        if let Some(moving) = moving_main_merkle_tree {
+            main_merkle_tree = Some(moving.join().expect("no panic"));
+        }
+        let main_merkle_tree = main_merkle_tree.expect("the tree is back");
         let mut aux_merkle_tree = gpu_aux_table.fri_domain_merkle_tree(
             domains.fri,
             &context,
@@ -376,7 +387,7 @@ impl GpuProver {
             None,
         );
         if let Some(storage) = tree_storage.pop() {
-            aux_merkle_tree.move_to_host(storage.join().expect("no panic"));
+            aux_merkle_tree.move_to_host(storage.join().expect("no panic"), false);
         }
         profiler!(stop "Merkle tree");
 
