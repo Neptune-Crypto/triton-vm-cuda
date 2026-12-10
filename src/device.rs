@@ -1678,38 +1678,43 @@ where
         indeterminates: &[XFieldElement],
         context: &Context,
     ) -> Vec<Array1<XFieldElement>> {
-        profiler!(start "interpolants");
-        let powers = context.powers_of(indeterminates);
-        let numerators = evaluate_base_columns_with_powers(
-            self.coefficients.as_ptr(),
-            self.num_base_columns,
-            context.log_n,
-            indeterminates.len(),
-            &powers,
-        );
-        profiler!(stop "interpolants");
-
-        profiler!(start "randomizers");
-        // Long randomizers are evaluated on the GPU, like the interpolants.
+        // Long randomizers are evaluated on the GPU, like the interpolants;
+        // the CPU evaluates the others in the meantime.
         let is_long = |column: usize| {
             self.long_randomizers
                 .as_ref()
                 .is_some_and(|(columns, _)| columns.contains(&column))
         };
-        let mut randomizer_evaluations = self
-            .host_randomizers
-            .par_iter()
-            .enumerate()
-            .map(|(column, randomizer)| {
-                indeterminates
-                    .iter()
-                    .filter(|_| !is_long(column))
-                    .map(|&indeterminate| {
-                        randomizer.par_evaluate::<_, XFieldElement>(indeterminate)
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
+        let evaluate_short_randomizers = || {
+            self.host_randomizers
+                .par_iter()
+                .enumerate()
+                .map(|(column, randomizer)| {
+                    indeterminates
+                        .iter()
+                        .filter(|_| !is_long(column))
+                        .map(|&indeterminate| randomizer.evaluate::<_, XFieldElement>(indeterminate))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let (numerators, powers, mut randomizer_evaluations) = std::thread::scope(|scope| {
+            let randomizer_evaluations = scope.spawn(evaluate_short_randomizers);
+            profiler!(start "interpolants");
+            let powers = context.powers_of(indeterminates);
+            let numerators = evaluate_base_columns_with_powers(
+                self.coefficients.as_ptr(),
+                self.num_base_columns,
+                context.log_n,
+                indeterminates.len(),
+                &powers,
+            );
+            profiler!(stop "interpolants");
+            let randomizer_evaluations = randomizer_evaluations.join().expect("no panic");
+            (numerators, powers, randomizer_evaluations)
+        });
+
+        profiler!(start "randomizers");
         if let Some((columns, coefficients)) = &self.long_randomizers {
             let values = evaluate_base_columns_with_powers(
                 coefficients.as_ptr(),
