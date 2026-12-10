@@ -46,21 +46,22 @@ pub struct GpuProver {
 }
 
 impl GpuProver {
-    /// How many cosets of the main table to keep in GPU memory, and how many
-    /// of the auxiliary table, given the memory that is free after uploading
-    /// the main table.
+    /// How many cosets of the main table to keep in GPU memory, how many of
+    /// the auxiliary table, and whether the main table's work buffer can
+    /// stay until the quotient needs it again, given the memory that is free
+    /// after uploading the main table.
     fn num_cosets_to_cache(
         domains: ProverDomains,
         main_table: &DeviceTable<MasterMainTable>,
         context: &Context,
         reclaimable_bytes: usize,
         num_trace_randomizers: usize,
-    ) -> (usize, usize) {
+    ) -> (usize, usize, bool) {
         if let Some(num_cosets) = std::env::var("TVM_CUDA_CACHED_COSETS")
             .ok()
             .and_then(|num_cosets| num_cosets.parse().ok())
         {
-            return (num_cosets, 0);
+            return (num_cosets, 0, false);
         }
 
         let bytes_per_element = size_of::<BFieldElement>();
@@ -81,8 +82,11 @@ impl GpuProver {
         // the auxiliary table's work buffer is needed.
         let free = (crate::device::free_bytes() + reclaimable_bytes).saturating_sub(reserve);
         if free < num_quotient_cosets * coset_bytes {
-            // Not all quotient cosets fit: the work buffer stays around.
-            return (free.saturating_sub(coset_bytes) / coset_bytes, 0);
+            // Not all quotient cosets fit: the quotient needs the work
+            // buffer, which stays around if there is room for that.
+            let work_buffer_stays = free >= coset_bytes;
+            let num_cosets = free.saturating_sub(coset_bytes) / coset_bytes;
+            return (num_cosets, 0, work_buffer_stays);
         }
 
         // On its last coset, the quotient needs few columns, if it is
@@ -91,7 +95,7 @@ impl GpuProver {
         let is_derived =
             crate::quotient::is_derivable(domains, num_quotient_cosets, num_trace_randomizers);
         if !is_derived {
-            return (num_quotient_cosets, 0);
+            return (num_quotient_cosets, 0, false);
         }
         let num_main_cosets = num_quotient_cosets - 1;
         let last_coset_bytes = crate::quotient::last_coset_main_columns_span()
@@ -99,7 +103,7 @@ impl GpuProver {
             * bytes_per_element;
         let free = free.saturating_sub(num_main_cosets * coset_bytes + last_coset_bytes);
         let num_aux_cosets = (free / aux_table_bytes).min(num_main_cosets);
-        (num_quotient_cosets, num_aux_cosets)
+        (num_quotient_cosets, num_aux_cosets, false)
     }
 
     /// Report where the main table that the GPU created differs from the
@@ -261,7 +265,7 @@ impl GpuProver {
         // on. If there is memory to spare, the main table's values there are
         // kept, which also helps when opening rows.
         let quotient_coset_offsets = crate::quotient::coset_offsets(domains);
-        let (num_cached_cosets, num_cached_aux_cosets) = Self::num_cosets_to_cache(
+        let (num_cached_cosets, num_cached_aux_cosets, main_work_stays) = Self::num_cosets_to_cache(
             domains,
             &gpu_main_table,
             &context,
@@ -307,6 +311,8 @@ impl GpuProver {
             &context,
             &mut work_main,
             &quotient_coset_offsets[..num_cached_cosets],
+            // as for the auxiliary table, below
+            quotient_coset_offsets.get(num_cached_cosets).copied(),
             Some(main_merkle_tree),
         );
         let main_merkle_root = main_merkle_tree.root();
@@ -320,8 +326,12 @@ impl GpuProver {
                 tree
             })
         });
-        // only needed again for the quotient, if at all
-        work_main = None;
+        // Only needed again for the quotient, if at all: then it stays, with
+        // the values on the coset that the quotient starts with, if there is
+        // room for it in the meantime.
+        if !main_work_stays {
+            work_main = None;
+        }
         profiler!(stop "Merkle tree");
 
         profiler!(start "Fiat-Shamir" ("hash"));
@@ -384,6 +394,9 @@ impl GpuProver {
             &context,
             &mut work_aux,
             &quotient_coset_offsets[..num_cached_aux_cosets],
+            // The quotient starts with the first coset whose values are not
+            // kept: the work buffer stays until then.
+            quotient_coset_offsets.get(num_cached_aux_cosets).copied(),
             None,
         );
         if let Some(storage) = tree_storage.pop() {

@@ -243,6 +243,15 @@ pub struct Buf {
 
     /// Whether the buffer is part of the arena.
     is_in_arena: bool,
+
+    /// No two buffers have the same number, ever: a buffer that takes the
+    /// place of another one in memory is not mistaken for it.
+    id: u64,
+}
+
+fn next_buffer_id() -> u64 {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Buf {
@@ -261,6 +270,7 @@ impl Buf {
             len,
             capacity,
             is_in_arena: true,
+            id: next_buffer_id(),
         })
     }
 
@@ -324,6 +334,7 @@ impl Buf {
                 len,
                 capacity,
                 is_in_arena: true,
+                id: next_buffer_id(),
             };
         }
         if std::env::var("TVM_CUDA_VERBOSE").is_ok()
@@ -350,6 +361,7 @@ impl Buf {
             len,
             capacity,
             is_in_arena: false,
+            id: next_buffer_id(),
         }
     }
 
@@ -820,6 +832,11 @@ where
     /// Some columns of the trace, if they were asked to be kept.
     original_trace: Option<Buf>,
 
+    /// The offset of the coset on which the values of all columns were
+    /// evaluated last, and the number of the buffer that holds them: they
+    /// need not be evaluated again as long as that buffer is around.
+    last_coset: Mutex<Option<(BFieldElement, u64)>>,
+
     /// The trace randomizers of all columns.
     host_randomizers: Vec<Polynomial<'static, T::Field>>,
 
@@ -1122,6 +1139,7 @@ where
             cached_cosets: vec![],
             long_randomizers,
             original_trace,
+            last_coset: Mutex::new(None),
             host_randomizers: all_randomizers,
             trace_domain: table.domains().trace,
             _table: PhantomData,
@@ -1179,7 +1197,10 @@ where
             return values.as_ptr();
         }
         let work = work.get_or_insert_with(|| Buf::new(self.coset_len(context)));
-        self.evaluate_columns_on_coset(offset, context, work, runs);
+        // The buffer may still hold the values from last time.
+        if *self.last_coset.lock().unwrap() != Some((offset, work.id)) {
+            self.evaluate_columns_on_coset(offset, context, work, runs);
+        }
         work.as_ptr()
     }
 
@@ -1468,6 +1489,13 @@ where
         assert!(work.len() >= self.num_base_columns * context.n());
         // SAFETY: the buffer holds all columns.
         unsafe { self.evaluate_columns_on_coset_at(offset, context, work.as_ptr(), runs) }
+        let has_all_columns = runs == [(0, self.num_base_columns)];
+        let mut last_coset = self.last_coset.lock().unwrap();
+        if has_all_columns {
+            *last_coset = Some((offset, work.id));
+        } else if last_coset.is_some_and(|(_, id)| id == work.id) {
+            *last_coset = None;
+        }
     }
 
     /// Like [`Self::evaluate_columns_on_coset`]. Column `c` goes to
@@ -1571,6 +1599,10 @@ where
             );
         }
         self.add_randomizers(-zerofiers[0], context);
+        let mut last_coset = self.last_coset.lock().unwrap();
+        if last_coset.is_some_and(|(_, id)| work.iter().any(|buffer| buffer.id == id)) {
+            *last_coset = None;
+        }
     }
 
     /// The number of base field elements per element of the table.
@@ -1960,8 +1992,11 @@ where
     }
 
     /// The Merkle tree of all rows of the table over the FRI domain. The
-    /// values on the cosets with the given offsets are kept. The tree's nodes
-    /// go to the given tree, if there is one, which allows for allocating it
+    /// values on the cosets with the given offsets are kept. The coset with
+    /// `last_offset` is the last one to be evaluated, unless its values are
+    /// kept anyway: they are in the work buffer afterwards, and need not be
+    /// evaluated again by whoever asks for them next. The tree's nodes go to
+    /// the given tree, if there is one, which allows for allocating it
     /// earlier.
     pub fn fri_domain_merkle_tree(
         &mut self,
@@ -1969,6 +2004,7 @@ where
         context: &Context,
         work: &mut Option<Buf>,
         offsets_to_cache: &[BFieldElement],
+        last_offset: Option<BFieldElement>,
         tree: Option<DeviceMerkleTree>,
     ) -> DeviceMerkleTree {
         let n = context.n();
@@ -2011,6 +2047,14 @@ where
         // not kept take a second work buffer, if there is room for one.
         let (mut kept, mut others): (Vec<_>, Vec<_>) = (0..num_cosets)
             .partition(|&i| buffers_to_cache.iter().any(|(o, _)| *o == coset_offset(i)));
+        // The cosets are taken from the end: the one to end with, whose
+        // values are then still in the work buffer, goes to the front.
+        if let Some(position) = others
+            .iter()
+            .position(|&i| Some(coset_offset(i)) == last_offset)
+        {
+            others[..=position].rotate_right(1);
+        }
         let evaluates_on_two_cosets = self.evaluates_on_two_cosets(context);
         let mut second_work = None;
         while let Some(coset_index) = kept.pop().or_else(|| others.pop()) {
