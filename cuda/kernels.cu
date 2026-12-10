@@ -479,6 +479,39 @@ __global__ void k_reduce_short_coalesced(const u64 *coefs, u64 ncols, int log_n,
     }
 }
 
+// Like `k_reduce_short_coalesced`, for runs of at least 32 coefficients: a
+// warp works on one run, each thread on every 32nd coefficient, and adds up
+// its threads' sums without leaving its registers.
+template <int num_tables>
+__global__ void k_reduce_short_by_warp(const u64 *coefs, u64 ncols, int log_n, int log_len,
+                                       const u64 *cp, u64 *out) {
+    u64 len = 1ull << log_len;
+    u64 num_terms = 1ull << (log_n - log_len);
+    u64 run_index = ((u64)blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (run_index >= ncols * len) return;
+    int lane = threadIdx.x % 32;
+    u64 c = run_index >> log_len, position = run_index & (len - 1);
+    const u64 *run = coefs + (c << log_n) + (position << (log_n - log_len));
+    u64 acc[num_tables];
+    for (int k = 0; k < num_tables; k++) acc[k] = 0;
+    for (u64 term = lane; term < num_terms; term += 32) {
+        u64 coefficient = run[term];
+        for (int k = 0; k < num_tables; k++)
+            acc[k] = fadd(acc[k], mont_mul(coefficient, cp[k * num_terms + term]));
+    }
+    for (int k = 0; k < num_tables; k++) {
+        for (int distance = 16; distance > 0; distance /= 2)
+            acc[k] = fadd(acc[k], __shfl_xor_sync(0xffffffff, acc[k], distance));
+    }
+    if (lane < num_tables) {
+        u64 j = log_len ? __brevll(position) >> (64 - log_len) : 0;
+        // every lane has every sum
+        u64 sum = 0;
+        for (int k = 0; k < num_tables; k++) sum = lane == k ? acc[k] : sum;
+        out[lane * ncols * len + (c << log_len) + j] = sum;
+    }
+}
+
 // out[k] = digests[idx[k]], for digests of 5 elements each.
 __global__ void k_gather_digests(const u64 *digests, const u64 *idx, u64 count, u64 *out) {
     u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1888,7 +1921,19 @@ void gpu_inner_products(const u64 *coefs, u64 ncols, u64 n, u64 block_len, const
 void gpu_reduce_short(const u64 *coefs, u64 ncols, int log_n, int log_len, const u64 *cp,
                       int num_tables, u64 *out) {
     if (num_tables > 4) abort();
-    if (log_n - log_len >= 8) {
+    // Short runs are a warp's work; longer ones keep a block busy.
+    if (log_n - log_len >= 5 && log_n - log_len <= 10) {
+        u64 num_threads = (ncols << log_len) * 32;
+#define REDUCE_SHORT_BY_WARP(NUM_TABLES) \
+    k_reduce_short_by_warp<NUM_TABLES><<<grid(num_threads), 256>>>(coefs, ncols, log_n, log_len, \
+                                                                  cp, out)
+        switch (num_tables) {
+        case 1: REDUCE_SHORT_BY_WARP(1); break;
+        case 2: REDUCE_SHORT_BY_WARP(2); break;
+        case 3: REDUCE_SHORT_BY_WARP(3); break;
+        default: REDUCE_SHORT_BY_WARP(4); break;
+        }
+    } else if (log_n - log_len >= 8) {
         u64 runs_per_block = log_len >= 4 ? 16 : 1ull << log_len;
         u64 num_blocks = (ncols << log_len) / runs_per_block;
 #define REDUCE_SHORT(NUM_TABLES) \
