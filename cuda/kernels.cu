@@ -1444,7 +1444,9 @@ static void ntt_dif_layers(int K, u64 *data, u64 ncols, int log_n, int lm, int l
 // last one's results have to go there. With passes that cheap, three short
 // ones beat two long ones, whose large blocks leave much of the GPU idle.
 // Two groups are in the works at any time, each on a stream of its own:
-// the kernels of one group are too small to keep the GPU busy.
+// the kernels of one group are too small to keep the GPU busy. The longest
+// columns that fit the cache are the exception: one of them is all there
+// is room for, and its kernels are large enough.
 //
 // Columns that do not fit the cache are transformed all at once, in as few
 // passes as possible.
@@ -1498,8 +1500,10 @@ static int smem_passes(int log_n, u64 ncols, int *layers) {
 }
 
 // The longest columns that are transformed within the cache, and the
-// shortest for which that is worth the many kernels.
-static const int NTT_MAX_LOG_CACHED = 21, NTT_MIN_LOG_CACHED = 16;
+// shortest for which that is worth the many kernels. The longest that two
+// streams can work on at the same time are half as long as the longest.
+static const int NTT_MAX_LOG_CACHED = 22, NTT_MIN_LOG_CACHED = 16;
+static const int NTT_MAX_LOG_CACHED_TWICE = NTT_MAX_LOG_CACHED - 1;
 
 static NttPlan ntt_plan(int log_n, u64 ncols) {
     NttPlan plan;
@@ -1509,8 +1513,9 @@ static NttPlan ntt_plan(int log_n, u64 ncols) {
         plan.num_passes = (log_n + 7) / 8;
         for (int pass = 0; pass < plan.num_passes; pass++)
             plan.layers[pass] = (log_n + plan.num_passes - 1 - pass) / plan.num_passes;
-        plan.columns_per_group = 1ull << (NTT_MAX_LOG_CACHED - log_n);
-        plan.num_streams = NTT_MAX_STREAMS;
+        const bool fits_twice = log_n <= NTT_MAX_LOG_CACHED_TWICE;
+        plan.columns_per_group = fits_twice ? 1ull << (NTT_MAX_LOG_CACHED_TWICE - log_n) : 1;
+        plan.num_streams = fits_twice ? NTT_MAX_STREAMS : 1;
     } else {
         plan.num_passes = smem_passes(log_n, ncols, plan.layers);
         plan.columns_per_group = ncols;
