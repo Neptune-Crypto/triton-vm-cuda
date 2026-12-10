@@ -1693,7 +1693,9 @@ where
                     indeterminates
                         .iter()
                         .filter(|_| !is_long(column))
-                        .map(|&indeterminate| randomizer.evaluate::<_, XFieldElement>(indeterminate))
+                        .map(|&indeterminate| {
+                            randomizer.evaluate::<_, XFieldElement>(indeterminate)
+                        })
                         .collect::<Vec<_>>()
                 })
                 .collect::<Vec<_>>()

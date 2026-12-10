@@ -34,7 +34,7 @@ pub fn coset_offsets(domains: ProverDomains) -> Vec<BFieldElement> {
 }
 
 /// Whether the quotient can be derived on some cosets from its values on
-/// others, see [`Derivation`].
+/// others, as `Derivation` does.
 pub fn is_derivable(
     domains: ProverDomains,
     num_cosets: usize,
