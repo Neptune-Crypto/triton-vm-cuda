@@ -2,6 +2,7 @@
 //! that define the columns are in `cuda/extension.cuh`; this is the part that
 //! stitches chunks of rows together.
 
+use rayon::prelude::*;
 use strum::IntoEnumIterator;
 use triton_vm::air::table_column::CascadeAuxColumn;
 use triton_vm::air::table_column::HashAuxColumn;
@@ -21,8 +22,12 @@ use crate::ffi;
 use crate::profiler;
 use crate::tapes::INSTRUCTION_TABLE;
 
-/// The number of rows whose maps one thread composes.
+/// The number of rows whose terms one thread adds up.
 const MAX_CHUNK_LEN: usize = 1 << 10;
+
+/// The number of rows whose maps one thread composes: one after the other,
+/// which is what sets the pace, so few.
+const MAX_RUNNING_VALUE_CHUNK_LEN: usize = 1 << 8;
 
 /// The columns that are log derivatives: running sums of fractions, starting
 /// from zero.
@@ -217,6 +222,8 @@ pub fn extend(aux_trace: &Buf, main_trace: &Buf, challenges: &Buf, n: usize) {
 
     // everything else; first the columns the others depend on
     profiler!(start "running values");
+    let chunk_len = MAX_RUNNING_VALUE_CHUNK_LEN.min(n);
+    let num_chunks = n / chunk_len;
     for columns in [running_values(), dependent_running_values()] {
         let device_columns =
             Buf::from_raw(&columns.iter().map(|&(c, _)| c as u64).collect::<Vec<_>>());
@@ -263,17 +270,17 @@ pub fn extend(aux_trace: &Buf, main_trace: &Buf, challenges: &Buf, n: usize) {
         let mut chunk_maps = vec![xfe!(0); 2 * columns.len() * num_chunks];
         maps.download(flat_mut(&mut chunk_maps));
         let mut initials = vec![xfe!(0); columns.len() * num_chunks];
-        for ((initials, chunk_maps), &(_, initial)) in initials
-            .chunks_mut(num_chunks)
-            .zip(chunk_maps.chunks(2 * num_chunks))
+        initials
+            .par_chunks_mut(num_chunks)
+            .zip(chunk_maps.par_chunks(2 * num_chunks))
             .zip(&columns)
-        {
-            let mut running_value = initial;
-            for (initial, map) in initials.iter_mut().zip(chunk_maps.chunks(2)) {
-                *initial = running_value;
-                running_value = map[0] * running_value + map[1];
-            }
-        }
+            .for_each(|((initials, chunk_maps), &(_, initial))| {
+                let mut running_value = initial;
+                for (initial, map) in initials.iter_mut().zip(chunk_maps.chunks(2)) {
+                    *initial = running_value;
+                    running_value = map[0] * running_value + map[1];
+                }
+            });
         let device_initials = Buf::new(3 * initials.len());
         device_initials.upload(flat_mut(&mut initials));
         profiler!(stop "stitch");
