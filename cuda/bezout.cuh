@@ -376,7 +376,7 @@ static bool bezout_coefficients(const u64 *roots, u64 k, u64 *scratch, const Bez
     auto t0 = std::chrono::steady_clock::now();
     auto lap = [&](const char *what) {
         if (!verbose) return;
-        CHK(cudaDeviceSynchronize());
+        CHK(synchronize());
         auto t1 = std::chrono::steady_clock::now();
         fprintf(stderr, "  bezout %s: %.2f ms\n", what,
                 std::chrono::duration<double, std::milli>(t1 - t0).count());

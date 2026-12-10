@@ -1,5 +1,27 @@
 #include "field.cuh"
 
+#include <atomic>
+
+// An upload that another thread makes while this one goes on with kernels
+// has a stream of its own, which does not hold up the others.
+static std::atomic<int> g_num_concurrent_uploads{0};
+static const int NTT_MAX_STREAMS = 2;
+static cudaStream_t g_ntt_streams[NTT_MAX_STREAMS];
+static bool g_ntt_streams_are_created = false;
+
+// Waits for all kernels: for everything, or, while an upload is under way
+// on another thread, for everything but that.
+static cudaError_t synchronize() {
+    if (g_num_concurrent_uploads.load() == 0) return cudaDeviceSynchronize();
+    if (g_ntt_streams_are_created) {
+        for (int i = 0; i < NTT_MAX_STREAMS; i++) {
+            cudaError_t error = cudaStreamSynchronize(g_ntt_streams[i]);
+            if (error != cudaSuccess) return error;
+        }
+    }
+    return cudaStreamSynchronize(0);
+}
+
 __constant__ unsigned char LUT[256];
 __constant__ u64 RC[80];
 __constant__ u32 MDS[16];
@@ -1438,15 +1460,12 @@ struct NttPlan {
     int num_streams;
 };
 
-static const int NTT_MAX_STREAMS = 2;
 static cudaStream_t ntt_stream(int index) {
-    static cudaStream_t streams[NTT_MAX_STREAMS];
-    static bool are_created = false;
-    if (!are_created) {
-        for (int i = 0; i < NTT_MAX_STREAMS; i++) CHK(cudaStreamCreate(&streams[i]));
-        are_created = true;
+    if (!g_ntt_streams_are_created) {
+        for (int i = 0; i < NTT_MAX_STREAMS; i++) CHK(cudaStreamCreate(&g_ntt_streams[i]));
+        g_ntt_streams_are_created = true;
     }
-    return streams[index];
+    return g_ntt_streams[index];
 }
 
 // The layers per pass of the transforms of columns that do not fit the
@@ -1547,29 +1566,51 @@ void gpu_init(const unsigned char *lut, const u64 *rc, const u32 *mds) {
 u64 *gpu_alloc(u64 bytes) { void *p; CHK(cudaMalloc(&p, bytes)); return (u64 *)p; }
 void gpu_free(u64 *p) { CHK(cudaFree(p)); }
 void gpu_upload(u64 *dev, const u64 *host, u64 bytes) { CHK(cudaMemcpy(dev, host, bytes, cudaMemcpyHostToDevice)); }
+// Like `gpu_upload`, without holding up the kernels of other threads.
+void gpu_upload_concurrently(u64 *dev, const u64 *host, u64 bytes) {
+    static std::atomic<cudaStream_t> stream{nullptr};
+    cudaStream_t own = stream.load();
+    if (!own) {
+        cudaStream_t created;
+        CHK(cudaStreamCreateWithFlags(&created, cudaStreamNonBlocking));
+        if (stream.compare_exchange_strong(own, created)) own = created;
+        else CHK(cudaStreamDestroy(created));
+    }
+    g_num_concurrent_uploads++;
+    // The driver serves one thread at a time, and an upload from pageable
+    // memory keeps it busy: short uploads let the other thread have its turn.
+    const u64 CHUNK = 1 << 21;
+    for (u64 done = 0; done < bytes; done += CHUNK) {
+        const u64 len = bytes - done < CHUNK ? bytes - done : CHUNK;
+        CHK(cudaMemcpyAsync((char *)dev + done, (const char *)host + done, len,
+                            cudaMemcpyHostToDevice, own));
+        CHK(cudaStreamSynchronize(own));
+    }
+    g_num_concurrent_uploads--;
+}
 void gpu_download(u64 *host, const u64 *dev, u64 bytes) { CHK(cudaMemcpy(host, dev, bytes, cudaMemcpyDeviceToHost)); }
 u64 gpu_free_bytes() {
     size_t free_bytes, total_bytes;
     CHK(cudaMemGetInfo(&free_bytes, &total_bytes));
     return free_bytes;
 }
-void gpu_sync() { CHK(cudaDeviceSynchronize()); }
+void gpu_sync() { CHK(synchronize()); }
 void gpu_columns_of_rows(const u64 *in, u64 nrows, u64 ncols, u64 *out, u64 out_stride,
                          u64 out_offset) {
     k_columns_of_rows<<<grid(nrows * ncols), 256>>>(in, nrows, ncols, out, out_stride, out_offset);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_hash_rows(const u64 *cols, int ncols, u64 nrows, u64 *out, u64 one, u64 out_stride,
                    u64 out_offset) {
     k_hash_rows<<<grid(nrows), 256>>>(cols, ncols, nrows, out, one, out_stride, out_offset);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 // digests: buffer of 2*n_leafs*5 u64; leafs at [n_leafs, 2 n_leafs), node i = hash(2i, 2i+1)
 void gpu_merkle(u64 *tree, u64 n_leafs, u64 one) {
     for (u64 n = n_leafs / 2; n >= 1; n /= 2) {
         k_merkle_layer<<<grid(n), 256>>>(tree + 2 * n * 5, tree + n * 5, n, one);
     }
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_ntt(u64 *data, u64 ncols, int log_n, const u64 *tw, int max_radix) {
     int lm = log_n;
@@ -1585,7 +1626,7 @@ void gpu_ntt(u64 *data, u64 ncols, int log_n, const u64 *tw, int max_radix) {
         else k_ntt_pass<6><<<g, 256>>>(data, ncols, log_n, lm, tw);
         lm -= R;
     }
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 // The number of layers of the first pass of `gpu_ntt_dit`. A `max_radix` of
 // 0 selects the shared-memory NTT.
@@ -1600,7 +1641,7 @@ void gpu_coset_scaling(u64 *lo, u64 *hi, int log_n, int max_radix, u64 offset) {
     int R = gpu_ntt_first_radix(log_n, max_radix);
     k_powers_bitrev<<<grid(1ull << (log_n - R)), 256>>>(lo, log_n - R, 0, offset);
     k_powers_bitrev<<<grid(1ull << R), 256>>>(hi, R, log_n - R, offset);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 // Evaluations (natural order) of the polynomials with coefficients `src`
 // (bit-reversed order), on a coset if `lo` and `hi` are given, into `data`.
@@ -1646,7 +1687,7 @@ void gpu_scaled_twiddles(u64 *out, int log_n, const u64 *tw, u64 offset) {
         scale = host_mont_mul(scale, scale);
     }
     k_scaled_twiddles<<<grid(1ull << log_n), 256>>>(out, log_n, tw, scales);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 // With a `max_radix` of 0, `tw` holds the scaled twiddle factors of
 // `gpu_scaled_twiddles`, and `lo` and `hi` are not used.
@@ -1672,7 +1713,7 @@ void gpu_ntt_dit(const u64 *src, u64 *data, u64 ncols, int log_n, const u64 *tw,
             }
         }
         CHK(cudaGetLastError());
-        CHK(cudaDeviceSynchronize());
+        CHK(synchronize());
         return;
     }
     int lm = 0;
@@ -1692,7 +1733,7 @@ void gpu_ntt_dit(const u64 *src, u64 *data, u64 ncols, int log_n, const u64 *tw,
         src = data;
         lo = nullptr;
     }
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 
 static void ntt_dit_later_passes(u64 *data, u64 ncols, int log_n, const u64 *tw,
@@ -1747,7 +1788,7 @@ void gpu_ntt_dit_twice(const u64 *src, u64 *data_a, u64 *data_b, u64 ncols, int 
     ntt_dit_later_passes(data_a, ncols, log_n, tw_a, plan);
     ntt_dit_later_passes(data_b, ncols, log_n, tw_b, plan);
     CHK(cudaGetLastError());
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 // The inverse of `gpu_ntt_dit` in its shared-memory mode: values in natural
 // order to coefficients in bit-reversed order, times `scale`. `tw` holds the
@@ -1770,16 +1811,16 @@ void gpu_ntt_dif(u64 *data, u64 ncols, int log_n, const u64 *tw, u64 scale) {
         }
     }
     CHK(cudaGetLastError());
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_add_randomizers(u64 *coefs, int log_n, u64 col_first, u64 ncols, u64 len, const u64 *rand,
                          u64 factor) {
     k_add_randomizers<<<grid(ncols * len), 256>>>(coefs, log_n, col_first, ncols, len, rand, factor);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_deinterleave3(const u64 *in, u64 *out, u64 ncols, u64 n) {
     k_deinterleave3<<<grid(ncols * n), 256>>>(in, out, ncols, n);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 // out[c * npoints + k] = Σ_p coefs[c][p] · vecs[k][p]; `scratch` holds
 // 3 · (n / block_len) · ncols · npoints words.
@@ -1828,7 +1869,7 @@ void gpu_inner_products(const u64 *coefs, u64 ncols, u64 n, u64 block_len, const
     }
     CHK(cudaGetLastError());
     k_sum_partials<<<grid(ncols * npoints), 256>>>(scratch, num_blocks, ncols * npoints, out);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_reduce_short(const u64 *coefs, u64 ncols, int log_n, int log_len, const u64 *cp,
                       int num_tables, u64 *out) {
@@ -1849,38 +1890,38 @@ void gpu_reduce_short(const u64 *coefs, u64 ncols, int log_n, int log_len, const
         k_reduce_short<<<grid(ncols << log_len), 256>>>(coefs, ncols, log_n, log_len, cp,
                                                         num_tables, out);
     }
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_gather_digests(const u64 *digests, const u64 *idx, u64 count, u64 *out) {
     k_gather_digests<<<grid(count * 5), 256>>>(digests, idx, count, out);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_zero(u64 *p, u64 bytes) { CHK(cudaMemset(p, 0, bytes)); }
 void gpu_scatter_poly(const u64 *in, u64 len, u64 *out, int log_n) {
     k_scatter_poly<<<grid(3 * len), 256>>>(in, len, out, log_n);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_deep(const u64 *cws, int log_n, u64 offset, u64 generator, const u64 *comps, int num_comps,
               u64 *out) {
     k_deep<<<grid(1ull << log_n), 256>>>(cws, log_n, offset, generator, comps, num_comps, out);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_xfe_leafs(const u64 *cw, u64 n, u64 *leafs) {
     k_xfe_leafs<<<grid(n), 256>>>(cw, n, leafs);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_fri_fold(const u64 *cw, u64 n, u64 offset_inv, u64 generator_inv, const u64 *ch,
                   u64 two_inv, u64 *out) {
     k_fri_fold<<<grid(n / 2), 256>>>(cw, n, offset_inv, generator_inv, ch, two_inv, out);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_powers(u64 *out, u64 len, u64 base, u64 scale) {
     k_powers<<<grid(len), 256>>>(out, len, base, scale);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_xpowers_bitrev(u64 *out, int log_n, const u64 *z) {
     k_xpowers_bitrev<<<grid(1ull << log_n), 256>>>(out, log_n, z[0], z[1], z[2]);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_air_tape(const u64 *main, const u64 *aux, u64 n, u64 unit_distance, const u64 *chal,
                   const u64 *wt, const u64 *tape, u32 tape_len, const u64 *consts,
@@ -1891,45 +1932,45 @@ void gpu_air_tape(const u64 *main, const u64 *aux, u64 n, u64 unit_distance, con
                                  coset_offset, tw, cons_zinv, omega_inv, out, out_stride,
                                  out_offset, classes);
     CHK(cudaGetLastError());
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_fill_tape(u64 *main, const u64 *aux, u64 *aux_out, u64 n, const u64 *chal,
                    const u64 *tape, u32 tape_len, const u64 *consts, int is_dual_row) {
     if (tape_len == 0) return;
     k_fill_tape<<<grid(n), 256>>>(main, aux, aux_out, n, chal, tape, tape_len, consts, is_dual_row);
     CHK(cudaGetLastError());
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_copy(u64 *dst, const u64 *src, u64 bytes) {
     CHK(cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToDevice));
 }
 void gpu_scale_powers_bitrev(u64 *data, u64 ncols, int log_n, u64 base, u64 factor) {
     k_scale_powers_bitrev<<<grid(ncols << log_n), 256>>>(data, ncols, log_n, base, factor);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_split_segments(const u64 *src, u64 ncols, int log_n, u64 *dst, int log_l, u64 num_segments) {
     k_split_segments<<<grid((num_segments * ncols) << log_l), 256>>>(src, ncols, log_n, dst, log_l,
                                                                      num_segments);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_poke_add(u64 *dst, const u64 *positions, const u64 *values, u64 count) {
     if (count == 0) return;
     k_poke_add<<<grid(count), 256>>>(dst, positions, values, count);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_add_scaled_powers_bitrev(u64 *segment, const u64 *next, u64 ncols, int log_l, u64 base,
                                   u64 factor) {
     k_add_scaled_powers_bitrev<<<grid(ncols << log_l), 256>>>(segment, next, ncols, log_l, base,
                                                               factor);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_spread(const u64 *src, u64 *dst, u64 ncols, int log_l, int log_n) {
     k_spread<<<grid(ncols << log_n), 256>>>(src, dst, ncols, log_l, log_n);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_weighted_sum_columns(const u64 *coefs, u64 ncols, u64 n, const u64 *wts, u64 *out) {
     k_weighted_sum_columns<<<grid(n), 256>>>(coefs, ncols, n, wts, out);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 // out[c * num_points + p] is the value of column `c` in point `p`; `scratch`
 // holds ncols · num_groups · 128 · num_points words, where `num_groups` is
@@ -1959,11 +2000,11 @@ void gpu_sparse_eval(const u64 *coefs, u64 ncols, int log_n, int num_cosets,
     k_sum_chunks<<<grid(ncols * num_points), 256>>>(scratch, ncols,
                                                     num_groups * SPARSE_TILE_BLOCKS, num_points,
                                                     out);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_powers_bitrev(u64 *out, int log_len, int shift, u64 base) {
     k_powers_bitrev<<<grid(1ull << log_len), 256>>>(out, log_len, shift, base);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 // The log derivatives among the auxiliary table's columns, part 1: writes
 // the rows' terms to the columns and the sums of chunks of rows to `sums`.
@@ -1984,7 +2025,7 @@ void gpu_ext_sums(const u64 *columns, u64 num_columns, const u64 *main, u64 n, c
         k_ext_sum_chunks<<<grid(num_columns * (n / chunk_len)), 256>>>(columns, num_columns, aux,
                                                                       n, chunk_len, sums);
     }
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 // Part 2: the running sums, given the running sum from before every chunk.
 void gpu_ext_sum_fill(const u64 *columns, u64 num_columns, u64 *aux, u64 n, u64 chunk_len,
@@ -1998,7 +2039,7 @@ void gpu_ext_sum_fill(const u64 *columns, u64 num_columns, u64 *aux, u64 n, u64 
         k_ext_sum_fill<<<grid(num_columns * (n / chunk_len)), 256>>>(columns, num_columns, aux, n,
                                                                     chunk_len, initials);
     }
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 // The other columns, part 1: the compositions of the maps of chunks of rows.
 void gpu_ext_affine_chunks(const u64 *columns, u64 num_columns, const u64 *main, u64 n,
@@ -2008,7 +2049,7 @@ void gpu_ext_affine_chunks(const u64 *columns, u64 num_columns, const u64 *main,
     k_ext_affine_chunks<<<grid(num_columns * (n / chunk_len)), 256>>>(columns, num_columns, c,
                                                                      chunk_len, out);
     CHK(cudaGetLastError());
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 // Part 2: the running values, given the running value from before every
 // chunk.
@@ -2019,21 +2060,21 @@ void gpu_ext_affine_fill(const u64 *columns, u64 num_columns, const u64 *main, u
     k_ext_affine_fill<<<grid(num_columns * (n / chunk_len)), 256>>>(columns, num_columns, c,
                                                                    chunk_len, initials, aux);
     CHK(cudaGetLastError());
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_add_columns(u64 *dst, u64 dst_len, const u64 *src, u64 len, u64 stride, u64 offset) {
     if (len == 0) return;
     k_add_columns<<<grid(3 * len), 256>>>(dst, dst_len, src, len, stride, offset);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_add_scaled(u64 *dst, const u64 *src, u64 count, u64 factor, int overwrites) {
     k_add_scaled<<<grid(count), 256>>>(dst, src, count, factor, overwrites);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_combine_randomized(const u64 *sums_0, const u64 *sums_1, const u64 *rand_0,
                             const u64 *rand_1, int log_n, u64 *out) {
     k_combine_randomized<<<grid(3ull << log_n), 256>>>(sums_0, sums_1, rand_0, rand_1, log_n, out);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 // The same two parts, where the first keeps what the second needs in
 // `prefixes` (six words per row of every column) instead of evaluating the
@@ -2045,19 +2086,19 @@ void gpu_ext_affine_prefixes(const u64 *columns, u64 num_columns, const u64 *mai
     k_ext_affine_prefixes<<<grid(num_columns * (n / chunk_len)), 256>>>(columns, num_columns, c,
                                                                        chunk_len, prefixes, out);
     CHK(cudaGetLastError());
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_ext_affine_apply(const u64 *columns, u64 num_columns, u64 n, u64 chunk_len,
                           const u64 *prefixes, const u64 *initials, u64 *aux) {
     k_ext_affine_apply<<<grid(num_columns * n), 256>>>(columns, num_columns, n, chunk_len, prefixes,
                                                        initials, aux);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 // ---- creation of the main table; see tables.cuh ----
 void gpu_tab_keys(const u64 *trace, u64 rows, u64 width, u64 column, u64 len, u64 *out) {
     if (len == 0) return;
     k_tab_keys<<<grid(len), 256>>>(trace, rows, width, column, len, out);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 // perm = the indices of the keys in ascending order of the keys; equal keys
 // keep their order.
@@ -2071,7 +2112,7 @@ void gpu_tab_stable_argsort(const u64 *keys, u64 len, u64 *perm) {
     thrust::device_ptr<u64> device_keys(sorted_keys);
     thrust::stable_sort_by_key(thrust::device, device_keys, device_keys + len, device_perm);
     CHK(cudaFree(sorted_keys));
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 // groups[r] = the number of the group of equal keys that sorted row `r` is
 // in, counting from 0. Returns the number of groups.
@@ -2089,25 +2130,25 @@ void gpu_tab_clock_jump_differences(const u64 *keys, const u64 *clocks, const u6
     if (len == 0) return;
     k_tab_clock_jump_differences<<<grid(len), 256>>>(keys, clocks, perm, len, num_real,
                                                      (unsigned long long *)counts);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_tab_processor(const u64 *trace, u64 rows, u64 n, const u64 *counts, u64 *out) {
     k_tab_processor<<<grid(n * PROCESSOR_WIDTH), 256>>>(trace, rows, n, counts, out);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_tab_op_stack(const u64 *trace, const u64 *perm, u64 rows, u64 n, u64 *out) {
     k_tab_op_stack<<<grid(n * OP_STACK_WIDTH), 256>>>(trace, perm, rows, n, out);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_tab_ram(const u64 *trace, const u64 *perm, u64 rows, u64 n, u64 *out) {
     k_tab_ram<<<grid(n), 256>>>(trace, perm, rows, n, out);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_tab_ram_bezout(const u64 *groups, u64 rows, u64 num_groups, const u64 *coefficients_0,
                         const u64 *coefficients_1, u64 n, u64 *out) {
     k_tab_ram_bezout<<<grid(n), 256>>>(groups, rows, num_groups, coefficients_0, coefficients_1, n,
                                        out);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 // The coefficients of the RAM table's Bézout polynomials, for the unique
 // keys of the sorted RAM table; see bezout.cuh. Returns 0 without a result if
@@ -2121,33 +2162,33 @@ int gpu_bezout_coefficients(const u64 *keys, const u64 *perm, const u64 *groups,
     BezoutTransforms ntt = {w, w_inverse, log_m, inverse_sizes};
     bool is_ok = bezout_coefficients(roots, num_groups, scratch, ntt, offset, offset_to_len,
                                      offset_inverse, out_a, out_b);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
     return is_ok;
 }
 void gpu_tab_jump_stack(const u64 *trace, const u64 *perm, u64 rows, u64 n, u64 *out) {
     k_tab_jump_stack<<<grid(n), 256>>>(trace, perm, rows, n, out);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_tab_program(const u64 *words, const u64 *multiplicities, u64 program_len,
                      u64 padded_program_len, const u64 *inverses, u64 n, u64 *out) {
     k_tab_program<<<grid(n), 256>>>(words, multiplicities, program_len, padded_program_len,
                                     inverses, n, out);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_tab_hash(const u64 *trace, u64 width, u64 program_hash_rows, u64 sponge_rows,
                   u64 hash_rows, const u64 *padding_row, u64 n, u64 *out) {
     k_tab_hash<<<grid(n * width), 256>>>(trace, width, program_hash_rows, sponge_rows, hash_rows,
                                          padding_row, n, out);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_tab_cascade(const u64 *limbs, const u64 *multiplicities, u64 rows, const u64 *lookup,
                      u64 n, u64 *out) {
     k_tab_cascade<<<grid(n), 256>>>(limbs, multiplicities, rows, lookup, n, out);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_tab_lookup(const u64 *multiplicities, const u64 *lookup, u64 n, u64 *out) {
     k_tab_lookup<<<grid(n), 256>>>(multiplicities, lookup, n, out);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_tab_u32(const u64 *opcodes, const u64 *lhs, const u64 *rhs, const u64 *multiplicities,
                  const u64 *starts, u64 num_entries, u64 rows, u64 n, u64 *out) {
@@ -2156,14 +2197,14 @@ void gpu_tab_u32(const u64 *opcodes, const u64 *lhs, const u64 *rhs, const u64 *
                                               num_entries, n, out);
     k_tab_u32_padding<<<grid(n), 256>>>(rows, n, out);
     CHK(cudaGetLastError());
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_gather_rows(const u64 *table, u64 ncols, u64 n, const u64 *rows, u64 num_rows, u64 *out) {
     k_gather_rows<<<grid(num_rows * ncols), 256>>>(table, ncols, n, rows, num_rows, out);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 void gpu_bitrev(const u64 *in, u64 *out, u64 ncols, int log_n) {
     k_bitrev<<<grid(ncols << log_n), 256>>>(in, out, ncols, log_n);
-    CHK(cudaDeviceSynchronize());
+    CHK(synchronize());
 }
 }

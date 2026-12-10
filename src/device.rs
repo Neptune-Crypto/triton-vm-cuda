@@ -378,6 +378,20 @@ impl Buf {
         };
     }
 
+    /// Like [`Self::upload_at`], for a thread other than the one that keeps
+    /// the GPU busy in the meantime: its kernels are not held up.
+    pub fn upload_concurrently_at(&self, offset: usize, elements: &[BFieldElement]) {
+        assert!(offset + elements.len() <= self.len);
+        // SAFETY: as in `upload`.
+        unsafe {
+            ffi::gpu_upload_concurrently(
+                self.ptr.add(offset),
+                elements.as_ptr().cast(),
+                8 * elements.len() as u64,
+            )
+        };
+    }
+
     pub fn download(&self, elements: &mut [BFieldElement]) {
         assert!(elements.len() <= self.len);
         // SAFETY: as in `upload`.
