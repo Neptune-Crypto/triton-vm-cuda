@@ -1808,8 +1808,9 @@ where
             };
             let no_randomizer = Polynomial::new(vec![]);
 
+            // all domains at once: the GPU is waiting
             host_remainders
-                .chunks(num_base_columns * len)
+                .par_chunks(num_base_columns * len)
                 .zip(&domains)
                 .zip(&zerofiers)
                 .map(|((host_remainders, &domain), &zerofier)| {
