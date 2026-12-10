@@ -1476,7 +1476,8 @@ static void ntt_dif_layers(int K, u64 *data, u64 ncols, int log_n, int lm, int l
 // transformed a few at a time, all passes of one group of columns before
 // the next group: only the first pass reads from memory then, and only the
 // last one's results have to go there. With passes that cheap, three short
-// ones beat two long ones, whose large blocks leave much of the GPU idle.
+// ones beat two long ones, whose large blocks leave much of the GPU idle,
+// unless the columns are so short that there are few blocks anyway.
 // Two groups are in the works at any time, each on a stream of its own:
 // the kernels of one group are too small to keep the GPU busy. The longest
 // columns that fit the cache are the exception: one of them is all there
@@ -1543,8 +1544,11 @@ static NttPlan ntt_plan(int log_n, u64 ncols) {
     NttPlan plan;
     const bool is_cached = log_n >= NTT_MIN_LOG_CACHED && log_n <= NTT_MAX_LOG_CACHED;
     if (is_cached) {
-        // passes of at most 8 layers, as equal as possible, longest first
-        plan.num_passes = (log_n + 7) / 8;
+        // Passes of at most 8 layers, as equal as possible, longest first.
+        // The kernels of short columns are small: two passes of 9 layers
+        // then beat three.
+        const int max_layers = log_n <= 18 ? 9 : 8;
+        plan.num_passes = (log_n + max_layers - 1) / max_layers;
         for (int pass = 0; pass < plan.num_passes; pass++)
             plan.layers[pass] = (log_n + plan.num_passes - 1 - pass) / plan.num_passes;
         const bool fits_twice = log_n <= NTT_MAX_LOG_CACHED_TWICE;
